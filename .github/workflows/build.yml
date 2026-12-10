@@ -1,0 +1,26 @@
+name: kernel
+on:
+  workflow_dispatch:
+  push:
+    paths: [build.sh, '*.config', '*.c', '*.h', '*.py', .github/workflows/build.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container: ghcr.io/void-linux/void-glibc-full:latest     # timeOS is built from Void packages
+    steps:
+      - name: Tools
+        run: |
+          xbps-install -Syu xbps
+          xbps-install -yu
+          xbps-install -y base-devel bc openssl-devel elfutils-devel perl python3 git wget zstd xz tar kmod cpio rsync
+      - uses: actions/checkout@v4
+      - name: Build
+        run: sh ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timeos-kernel
+          path: out/
+          compression-level: 0
