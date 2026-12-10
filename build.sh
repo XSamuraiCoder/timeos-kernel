@@ -4,6 +4,12 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 V=7.3.8; W=$HERE/work; OUT=$HERE/out
 mkdir -p "$W" "$OUT/modroot"; cd "$W"
+# ccache keeps every compiled file, so a run that was cut off is not wasted. A fixed build date lets it match.
+if command -v ccache >/dev/null; then
+  mkdir -p "$W/ccbin"; ln -sf "$(command -v ccache)" "$W/ccbin/gcc"; PATH=$W/ccbin:$PATH
+  export KBUILD_BUILD_TIMESTAMP="2026-12-09 00:00:00 UTC" KBUILD_BUILD_USER=timeos KBUILD_BUILD_HOST=build
+  ccache -M 4G; ccache -z
+fi
 wget -q https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$V.tar.xz
 sha256sum -c "$HERE/linux.sha256"
 tar -xJf linux-$V.tar.xz; rm linux-$V.tar.xz; cd linux-$V

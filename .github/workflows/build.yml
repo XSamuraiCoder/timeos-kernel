@@ -15,10 +15,25 @@ jobs:
         run: |
           xbps-install -Syu xbps
           xbps-install -yu
-          xbps-install -y bash base-devel flex bison bc openssl-devel elfutils-devel perl python3 git wget zstd xz tar kmod cpio rsync
+          xbps-install -y ccache bash base-devel flex bison bc openssl-devel elfutils-devel perl python3 git wget zstd xz tar kmod cpio rsync
       - uses: actions/checkout@v4
+      - name: Restore compile cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
       - name: Build
+        timeout-minutes: 320        # stop before the job limit, so there is still time to save the cache
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/ccache
         run: sh ./build.sh
+      - name: Save compile cache
+        if: always()                # also after a timeout, a failure or a cancel
+        uses: actions/cache/save@v4
+        with:
+          path: ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: timeos-kernel
