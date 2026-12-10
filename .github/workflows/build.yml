@@ -15,7 +15,7 @@ jobs:
         run: |
           xbps-install -Syu xbps
           xbps-install -yu
-          xbps-install -y base-devel bc openssl-devel elfutils-devel perl python3 git wget zstd xz tar kmod cpio rsync
+          xbps-install -y bash base-devel flex bison bc openssl-devel elfutils-devel perl python3 git wget zstd xz tar kmod cpio rsync
       - uses: actions/checkout@v4
       - name: Build
         run: sh ./build.sh
