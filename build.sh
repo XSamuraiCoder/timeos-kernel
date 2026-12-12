@@ -18,14 +18,18 @@ python3 "$HERE/patch_kernel7.py" . "$HERE"
 make -s defconfig
 scripts/kconfig/merge_config.sh -m -O . .config "$HERE/fedora7-x86_64.config" "$HERE/kernel.config" "$HERE/kernel7.config" >/dev/null
 scripts/config -e DEBUG_INFO_NONE -d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_DWARF5 -d DEBUG_INFO_BTF \
-  -d LOCALVERSION_AUTO --set-str LOCALVERSION "-timeos" --set-str SYSTEM_TRUSTED_KEYS "" --set-str SYSTEM_REVOCATION_KEYS ""
+  -d LOCALVERSION_AUTO --set-str LOCALVERSION "-timeos-kvm" --set-str SYSTEM_TRUSTED_KEYS "" --set-str SYSTEM_REVOCATION_KEYS ""
 make -s olddefconfig
 grep -q '^CONFIG_NTFS3_FS=y' .config && grep -q '^CONFIG_HYPERV_NET=y' .config || { echo "timeOS options missing from .config"; exit 1; }
+for o in KVM=m KVM_INTEL=m KVM_AMD=m MODULE_SIG_KEY_TYPE_RSA=y; do   # fail now, not after two hours
+  grep -q "^CONFIG_$o\$" .config || { echo "CONFIG_$o missing from .config"; exit 1; }
+done
 make -j"$(nproc)" LOCALVERSION= bzImage modules
 KV=$(make -s LOCALVERSION= kernelrelease)
 make -s LOCALVERSION= INSTALL_MOD_PATH="$OUT/modroot" INSTALL_MOD_STRIP=1 modules_install
 rm -f "$OUT/modroot/lib/modules/$KV/build"
 cp arch/x86/boot/bzImage "$OUT/vmlinuz-$KV"; cp .config "$OUT/config-$KV"; cp System.map Module.symvers "$OUT/"
 echo "$KV" > "$OUT/release"
+sh "$HERE/package.sh" "$OUT/modroot" arch/x86/boot/bzImage "$KV" "$(sed -n 's/.*UTS_VERSION "\(.*\)"/\1/p' include/generated/utsversion.h)" "$OUT"
 tar -C "$OUT" -I 'zstd -T0' -cf "$OUT/modules-$KV.tar.zst" modroot; rm -rf "$OUT/modroot"
 (cd "$OUT" && sha256sum * > SHA256SUMS); ls -lh "$OUT"
