@@ -21,18 +21,20 @@ dir /proc 755 0 0
 dir /sys 755 0 0
 dir /etc 755 0 0
 dir /etc/profile.d 755 0 0
+dir /root 755 0 0
+dir /root/project 755 0 0
 file /etc/profile $WEB/profile 644 0 0
 nod /dev/console 600 0 0 c 5 1
 file /bin/busybox $W/busybox 755 0 0
 slink /bin/sh busybox 777 0 0
 file /bin/tm $WEB/tm 755 0 0
-file /init $WEB/init 755 0 0
+file /init $HERE/init 755 0 0
 L
 cd linux-$V
 make -s ARCH=x86_64 tinyconfig
 scripts/config -e 64BIT
 for o in TTY PRINTK SERIAL_8250 SERIAL_8250_CONSOLE BINFMT_ELF BINFMT_SCRIPT BLK_DEV_INITRD RD_ZSTD KERNEL_ZSTD PROC_FS SYSFS \
-         DEVTMPFS TMPFS SHMEM FUTEX EPOLL SIGNALFD TIMERFD EVENTFD POSIX_TIMERS MULTIUSER FILE_LOCKING UNIX NET INET; do
+         PCI VIRTIO_MENU VIRTIO_PCI NETDEVICES NETWORK_FILESYSTEMS NET_9P NET_9P_VIRTIO 9P_FS DEVTMPFS TMPFS SHMEM FUTEX EPOLL SIGNALFD TIMERFD EVENTFD POSIX_TIMERS MULTIUSER FILE_LOCKING UNIX NET INET; do
   scripts/config -e $o
 done
 scripts/config -d SMP -e EMBEDDED --set-str INITRAMFS_SOURCE "$W/initramfs.list" --set-str LOCALVERSION "-timeos-web" -d LOCALVERSION_AUTO

@@ -1,0 +1,10 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc none /proc; mount -t sysfs none /sys; mount -t devtmpfs none /dev
+mkdir -p /root /tmp; export HOME=/root PATH=/bin
+hostname timeos; mkdir -p /home /etc /srv /opt /usr/local; echo arm > /proc/timemachine; cd /root
+# The folder open in TIde, shared by the page: what's written here is written there.
+mkdir -p /root/project
+if mount -t 9p -o trans=virtio,version=9p2000.L,msize=131072 project /root/project 2>/dev/null; then cd /root/project; fi
+echo; echo "timeOS $(uname -r). Type 'busybox --list' to see the commands."
+while true; do setsid sh -c 'exec sh -l </dev/ttyS0 >/dev/ttyS0 2>&1'; done

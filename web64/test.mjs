@@ -20,6 +20,12 @@ const page = await browser.newPage();
 page.on("pageerror", (e) => console.log("page error:", e.message));
 page.on("console", (m) => m.type() === "error" && console.log("console:", m.text().slice(0, 300)));
 const screen = () => page.evaluate(() => { const b = window.term.buffer.active; let t = ""; for (let i = 0; i < b.length; i++) t += b.getLine(i).translateToString(true) + "\n"; return t.trimEnd(); });
+// A project as TIde would share it, put there before the machine starts.
+await page.addInitScript(() => {
+  window.project = (FS) => {
+    FS.writeFile("/project/from-tide.txt", "hello from the page\n");
+  };
+});
 const t0 = Date.now(), since = () => ((Date.now() - t0) / 1000).toFixed(1);
 async function until(text, minutes) {
   const end = Date.now() + minutes * 60000;
@@ -38,7 +44,16 @@ try {
   console.log(`PROMPT after ${since()}s`);
   await type('uname -rm; echo x > a; rm a; tm undo; cat a; echo S""1');
   await until("\nS1", 3);
+  await type('pwd; cat from-tide.txt; echo from-linux > from-linux.txt; echo S""2');
+  await until("\nS2", 3);
+  const back = await page.evaluate(() => new TextDecoder().decode(window.fs.readFile("/project/from-linux.txt")));
+  console.log(`SHARED FOLDER: ${back.trim() === "from-linux" && (await screen()).includes("hello from the page") ? "works both ways" : "FAILED"}`);
   if (initrd) {
+    // The CE example, built in the shared folder: its program has to be readable by the page.
+    await type('cp -r /opt/CEdev/examples/hello_world/. /root/project/ && make >/dev/null && echo CE-""DONE');
+    await until("\nCE-DONE", 20);
+    console.log(`PROJECT BUILD: the page reads bin/DEMO.8xp, ${await page.evaluate(() => window.fs.readFile("/project/bin/DEMO.8xp").length)} bytes`);
+    await type('cd /root');
     for (const [what, line] of [
       ["CEdev", "cp -r /opt/CEdev/examples/hello_world h && cd h && make && ls bin/*.8xp && touch /root/ok; cd /root"],
       ["Ndless", "printf 'int main(void){return 0;}' > n.c && nspire-gcc n.c -o n.elf && genzehn --input n.elf --output n.tns && ls n.tns && touch ok"],

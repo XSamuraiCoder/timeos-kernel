@@ -21,11 +21,12 @@ const files = await Promise.all(names.map(async (n) => [n, await get(n)]));
 const Module = {
   pty: slave,
   mainScriptUrlOrBlob: new URL("out.js", location).href,
-  arguments: ["-nographic", "-m", params.get("m") ?? "1536M", "-accel", "tcg,tb-size=256", "-L", "/pack/", "-nic", "none",
+  arguments: ["-nographic", "-m", params.get("m") ?? "1536M", "-accel", "tcg,tb-size=256", "-L", "/pack/", "-nic", "none", "-virtfs", "local,path=/project,mount_tag=project,security_model=none",
     "-kernel", "/pack/bzImage", ...(params.has("initrd") ? ["-initrd", "/pack/initrd"] : []), "-append", "console=ttyS0 quiet"],
-  preRun: [(m) => { m.FS.mkdir("/pack"); for (const [n, data] of files) m.FS.writeFile(`/pack/${n}`, data); }],
+  preRun: [(m) => { m.FS.mkdir("/pack"); m.FS.mkdir("/project"); window.project?.(m.FS); for (const [n, data] of files) m.FS.writeFile(`/pack/${n}`, data); }],
 };
 const instance = await start(Module);
+window.fs = (instance ?? Module).FS; // the shared folder is /project here
 // QEMU waits for input with poll; the terminal says when there is some.
 const tty = (instance ?? Module).TTY, poll = tty.stream_ops.poll;
 tty.stream_ops.poll = (stream, timeout) => (slave.readable ? poll.call(stream, timeout) : slave.writable ? 4 : 0);
