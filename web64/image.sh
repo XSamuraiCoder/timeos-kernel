@@ -17,9 +17,10 @@ rm -f "${R:?}"/opt/ndless-sdk/toolchain/install/bin/*-lto-dump "${R:?}"/opt/CEde
 find "$R/opt/ndless-sdk" -type f -perm -u+x | while read -r f; do
   if file -b "$f" | grep -q "ELF 64-bit.*x86-64"; then strip "$f"; fi
 done
-cp "$(command -v make)" "$R/bin/make"
 # tosh, the terminal's shell, with what a full-screen shell needs: a user name and the terminal's description.
 tar xzf "$TOSH" -C "$R"
+# make goes in /usr, which the machine takes from this image.
+cp "$(command -v make)" "$R/usr/bin/make"
 mkdir -p "$R/etc" "$R/lib/terminfo/x"
 echo 'root:x:0:0:root:/root:/usr/bin/tosh' > "$R/etc/passwd"
 # Some of the Ndless SDK's tools are bash scripts (tosh is bash), and env is looked for in /usr/bin.
@@ -30,7 +31,7 @@ cp /lib/terminfo/x/xterm-256color "$R/lib/terminfo/x/"
   case "$lib" in "$R"/*) continue ;; esac
   mkdir -p "$R$(dirname "$lib")"; cp -L "$lib" "$R$lib"
 done
-printf 'export CEDEV=/opt/CEdev\nexport PATH=$PATH:/opt/CEdev/bin:/opt/CEdev/binutils/bin:/opt/ndless-sdk/bin:/opt/ndless-sdk/toolchain/install/bin:/opt/spasm/bin\n' > "$R/etc/profile.d/toolchains.sh"
+printf 'export CEDEV=/opt/CEdev\nexport PATH=$PATH:/opt/CEdev/bin:/opt/CEdev/binutils/bin:/opt/ndless-sdk/bin:/opt/ndless-sdk/toolchain/install/bin:/opt/spasm/bin:/usr/bin\n' > "$R/etc/profile.d/toolchains.sh"
 chmod 755 "$R"
 mksquashfs "$R" "$OUT" -comp zstd -Xcompression-level 19 -b 131072 -all-root -noappend -no-progress -quiet
 rm -rf "${R:?}"
