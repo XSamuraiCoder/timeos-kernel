@@ -39,10 +39,19 @@ try {
   await type('uname -rm; echo x > a; rm a; tm undo; cat a; echo S""1');
   await until("\nS1", 3);
   if (initrd) {
-    const c0 = Date.now();
-    await type('cp -r /opt/CEdev/examples/hello_world h && cd h && make; ls bin; echo S""2');
-    await until("\nS2", 20);
-    console.log(`BUILD took ${((Date.now() - c0) / 1000).toFixed(1)}s`);
+    for (const [what, line] of [
+      ["CEdev", "cp -r /opt/CEdev/examples/hello_world h && cd h && make && ls bin/*.8xp && touch /root/ok; cd /root"],
+      ["Ndless", "printf 'int main(void){return 0;}' > n.c && nspire-gcc n.c -o n.elf && genzehn --input n.elf --output n.tns && ls n.tns && touch ok"],
+      ["spasm", "printf ' ret\\n' > s.asm && spasm s.asm s.bin && ls s.bin && touch ok"],
+    ]) {
+      const c0 = Date.now();
+      // The marker is typed with "" inside, so seeing it means the line finished, not that it was typed.
+      await type(`rm -f /root/ok; ${line}; [ -f /root/ok ] && echo ${what}-""BUILT; echo ${what}-""END`);
+      await until(`\n${what}-END`, 20);
+      const ok = (await screen()).includes(`\n${what}-BUILT`);
+      console.log(`${what}: ${ok ? "built" : "FAILED"} in ${((Date.now() - c0) / 1000).toFixed(1)}s`);
+      if (!ok) process.exitCode = 1;
+    }
   }
   console.log(await screen());
 } finally { await browser.close(); server.close(); }

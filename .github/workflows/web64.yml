@@ -41,12 +41,25 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq flex bison libelf-dev bc zstd cpio
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq flex bison libelf-dev bc zstd cpio \
+          libboost-program-options1.74.0 libmpc3 libmpfr6 libgmp10
       - run: sh web64/build.sh "$PWD/work"
       - run: |
           curl -fsSL -o CEdev-Linux.tar.gz https://github.com/CE-Programming/toolchain/releases/download/v15.0/CEdev-Linux.tar.gz
+          # The Ndless SDK for 64-bit Linux, as its own repository's workflow built it.
+          R=XSamuraiCoder/custom-TI-toolchains
+          id=$(gh run list -R $R --branch ndless --limit 1 --json databaseId -q '.[0].databaseId')
+          gh run download $id -R $R -n ndless-linux -D ndless
+          git clone -q https://github.com/alberthdev/spasm-ng.git src && (cd src && git checkout -q 5f0786d38f064835be674d4b7df42969967bb73c)
+          mkdir -p spasm/bin spasm/inc
+          (cd src && g++ -static -O2 -w -std=gnu++14 -DUSE_REUSABLES -DUNIXVER -DUSE_BUILTIN_FCREATE -DNO_APPSIGN \
+            main.cpp opcodes.cpp pass_one.cpp pass_two.cpp utils.cpp export.cpp preop.cpp directive.cpp console.cpp \
+            expand_buf.cpp hash.cpp list.cpp parser.cpp storage.cpp errors.cpp bitmap.cpp modp_ascii.cpp opcodes_ez80.cpp -o ../spasm/bin/spasm)
+          strip spasm/bin/spasm && cp src/inc/*.inc spasm/inc/ && tar czf spasm.tar.gz spasm
           mkdir out && cp work/bzImage out/
-          sh web64/initrd.sh CEdev-Linux.tar.gz out/initrd
+          sh web64/initrd.sh CEdev-Linux.tar.gz ndless/ndless-sdk-linux-x86_64.tar.gz spasm.tar.gz out/initrd.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v4
         with: { name: timeos64, path: out, if-no-files-found: error }
 
@@ -68,7 +81,7 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Without the toolchain
         run: node web64/test.mjs site
-      - name: With CEdev, building hello_world
+      - name: With the toolchains, building a program with each
         run: INITRD=1 node web64/test.mjs site
       - if: always()
         uses: actions/upload-artifact@v4
