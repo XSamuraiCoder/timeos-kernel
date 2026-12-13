@@ -1,0 +1,73 @@
+# Trial: 64-bit timeOS in QEMU compiled to WebAssembly. Prints boot and build times.
+name: web64
+on:
+  push:
+    branches: [web64]
+  workflow_dispatch:
+jobs:
+  qemu:
+    name: QEMU for WebAssembly
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/cache@v4
+        id: cache
+        with: { path: qemu-out, key: qemu-wasm-0ef7b4e-1 }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone -q https://github.com/ktock/qemu-wasm src && cd src && git checkout -q 0ef7b4e
+          DOCKER_BUILDKIT=1 docker build -t buildqemu - < Dockerfile
+          docker run -d --name q -v "$PWD:/qemu/:ro" buildqemu
+          F="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc --js-library=/build/node_modules/xterm-pty/emscripten-pty.js -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
+          docker exec q emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
+            --without-default-features --enable-system --with-coroutine=fiber \
+            --extra-cflags="$F" --extra-cxxflags="$F" \
+            --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,TTY,FS"
+          docker exec q sh -c 'emmake make -j'"$(nproc)"' qemu-system-x86_64'
+          mkdir ../qemu-out
+          docker cp q:/build/qemu-system-x86_64 ../qemu-out/out.js
+          for f in qemu-system-x86_64.wasm qemu-system-x86_64.worker.js; do docker cp q:/build/$f ../qemu-out/; done
+          for f in bios-256k.bin vgabios-stdvga.bin kvmvapic.bin linuxboot_dma.bin; do cp pc-bios/$f ../qemu-out/; done
+          docker cp q:/build/node_modules/xterm-pty/index.js ../qemu-out/xterm-pty.js
+          ls -l ../qemu-out
+      - uses: actions/upload-artifact@v4
+        with: { name: qemu-wasm, path: qemu-out, if-no-files-found: error }
+
+  kernel:
+    name: Kernel and toolchain image
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq flex bison libelf-dev bc zstd cpio
+      - run: sh web64/build.sh "$PWD/work"
+      - run: |
+          curl -fsSL -o CEdev-Linux.tar.gz https://github.com/CE-Programming/toolchain/releases/download/v15.0/CEdev-Linux.tar.gz
+          mkdir out && cp work/bzImage out/
+          sh web64/initrd.sh CEdev-Linux.tar.gz out/initrd
+      - uses: actions/upload-artifact@v4
+        with: { name: timeos64, path: out, if-no-files-found: error }
+
+  boot:
+    name: Boot it in Chromium and time it
+    needs: [qemu, kernel]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: qemu-wasm, path: site }
+      - uses: actions/download-artifact@v4
+        with: { name: timeos64, path: site }
+      - run: |
+          cp web64/page/* site/
+          npm i -s playwright@1.54 @xterm/xterm@5.3.0 xterm@5.3.0
+          cp node_modules/xterm/lib/xterm.js node_modules/xterm/css/xterm.css site/
+          npx playwright install --with-deps chromium
+      - name: Without the toolchain
+        run: node web64/test.mjs site
+      - name: With CEdev, building hello_world
+        run: INITRD=1 node web64/test.mjs site
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: page, path: site }

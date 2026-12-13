@@ -1,0 +1,25 @@
+// QEMU (WebAssembly) booting timeOS, on a terminal. Its files are fetched into Emscripten's filesystem first.
+import start from "./out.js";
+
+const term = new Terminal({ rows: 40, cols: 120, scrollback: 5000 });
+window.term = term;
+term.open(document.getElementById("terminal"));
+const { master, slave } = openpty();
+term.loadAddon(master);
+
+const params = new URLSearchParams(location.search);
+const names = ["bzImage", "bios-256k.bin", "kvmvapic.bin", "linuxboot_dma.bin", "vgabios-stdvga.bin"];
+if (params.has("initrd")) names.push("initrd");
+const files = await Promise.all(names.map(async (n) => [n, new Uint8Array(await (await fetch(n)).arrayBuffer())]));
+
+const Module = {
+  pty: slave,
+  mainScriptUrlOrBlob: new URL("out.js", location).href,
+  arguments: ["-nographic", "-m", params.get("m") ?? "1024M", "-accel", "tcg,tb-size=500", "-L", "/pack/", "-nic", "none",
+    "-kernel", "/pack/bzImage", ...(params.has("initrd") ? ["-initrd", "/pack/initrd"] : []), "-append", "console=ttyS0 quiet"],
+  preRun: [(m) => { m.FS.mkdir("/pack"); for (const [n, data] of files) m.FS.writeFile(`/pack/${n}`, data); }],
+};
+const instance = await start(Module);
+// QEMU waits for input with poll; the terminal says when there is some.
+const tty = (instance ?? Module).TTY, poll = tty.stream_ops.poll;
+tty.stream_ops.poll = (stream, timeout) => (slave.readable ? poll.call(stream, timeout) : slave.writable ? 4 : 0);

@@ -1,0 +1,48 @@
+// Boots the page in headless Chromium and times it: to the prompt, then (with INITRD=1) building a CE program.
+//   node web64/test.mjs DIR      DIR holds the page, out.js, QEMU's files, bzImage and initrd
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { join, extname } from "node:path";
+import { chromium } from "playwright";
+
+const dir = process.argv[2];
+const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css" };
+const server = createServer(async (req, res) => {
+  const name = new URL(req.url, "http://x").pathname.slice(1) || "index.html";
+  // Threads need the page to be cross-origin isolated.
+  const headers = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "content-type": types[extname(name)] ?? "application/octet-stream" };
+  try { const body = await readFile(join(dir, name.replace(/\.\./g, ""))); res.writeHead(200, headers); res.end(body); }
+  catch { res.writeHead(404, headers); res.end(); }
+}).listen(8099, "127.0.0.1");
+
+const browser = await chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME } : {});
+const page = await browser.newPage();
+page.on("pageerror", (e) => console.log("page error:", e.message));
+page.on("console", (m) => m.type() === "error" && console.log("console:", m.text().slice(0, 300)));
+const screen = () => page.evaluate(() => { const b = window.term.buffer.active; let t = ""; for (let i = 0; i < b.length; i++) t += b.getLine(i).translateToString(true) + "\n"; return t.trimEnd(); });
+const t0 = Date.now(), since = () => ((Date.now() - t0) / 1000).toFixed(1);
+async function until(text, minutes) {
+  const end = Date.now() + minutes * 60000;
+  while (Date.now() < end) {
+    if (await page.evaluate(() => !!window.term).catch(() => false) && (await screen()).includes(text)) return;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  console.log(await screen().catch(() => "(no screen)"));
+  throw new Error(`no "${text}" after ${minutes} minutes`);
+}
+async function type(line) { await page.locator(".xterm-helper-textarea").focus(); await page.keyboard.type(line + "\n"); }
+const initrd = !!process.env.INITRD;
+try {
+  await page.goto(`http://127.0.0.1:8099/${initrd ? "?initrd" : ""}`);
+  await until("/root #", initrd ? 20 : 8);
+  console.log(`PROMPT after ${since()}s`);
+  await type('uname -rm; echo x > a; rm a; tm undo; cat a; echo S""1');
+  await until("\nS1", 3);
+  if (initrd) {
+    const c0 = Date.now();
+    await type('cp -r /opt/CEdev/examples/hello_world h && cd h && make; ls bin; echo S""2');
+    await until("\nS2", 20);
+    console.log(`BUILD took ${((Date.now() - c0) / 1000).toFixed(1)}s`);
+  }
+  console.log(await screen());
+} finally { await browser.close(); server.close(); }
