@@ -16,6 +16,8 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         run: |
           git clone -q https://github.com/ktock/qemu-wasm src && cd src && git checkout -q 0ef7b4e
+          # zlib.net keeps only the newest release; this one is on GitHub.
+          sed -i "s#https://zlib.net/zlib-\$ZLIB_VERSION.tar.xz#https://github.com/madler/zlib/releases/download/v\$ZLIB_VERSION/zlib-\$ZLIB_VERSION.tar.xz#" Dockerfile
           DOCKER_BUILDKIT=1 docker build -t buildqemu - < Dockerfile
           docker run -d --name q -v "$PWD:/qemu/:ro" buildqemu
           F="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc --js-library=/build/node_modules/xterm-pty/emscripten-pty.js -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"

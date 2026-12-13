@@ -1,0 +1,2 @@
+# Each toolchain image adds its own file to profile.d.
+for f in /etc/profile.d/*.sh; do [ -r "$f" ] && . "$f"; done
