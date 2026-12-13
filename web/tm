@@ -1,0 +1,3 @@
+#!/bin/busybox sh
+# The time machine: tm timeline | changes | undo | redo | trash
+echo "${*:-timeline}" > /proc/timemachine && cat /proc/timemachine

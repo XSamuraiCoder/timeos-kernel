@@ -29,6 +29,7 @@
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
 #include <linux/timekeeping.h>
+#include <linux/math64.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/string.h>
@@ -527,12 +528,14 @@ static u64 steps_to_ms(int steps)
 
 static void ago(char *b, size_t n, u64 ms)
 {
-	u64 now = tm_now(), s = now > ms ? (now - ms) / 1000 : 0;
+	u64 now = tm_now();
+	/* 32 bits, divided with div_u64: a 32-bit kernel has no 64-bit division to link against */
+	u32 s = now > ms ? (u32)div_u64(now - ms, 1000) : 0;
 
-	if (s < 60) scnprintf(b, n, "%llus ago", s);
-	else if (s < 3600) scnprintf(b, n, "%llum%02llus ago", s / 60, s % 60);
-	else if (s < 86400) scnprintf(b, n, "%lluh%02llum ago", s / 3600, s / 60 % 60);
-	else scnprintf(b, n, "%llud ago", s / 86400);
+	if (s < 60) scnprintf(b, n, "%us ago", s);
+	else if (s < 3600) scnprintf(b, n, "%um%02us ago", s / 60, s % 60);
+	else if (s < 86400) scnprintf(b, n, "%uh%02um ago", s / 3600, s / 60 % 60);
+	else scnprintf(b, n, "%ud ago", s / 86400);
 }
 
 static const char *opname(char op)

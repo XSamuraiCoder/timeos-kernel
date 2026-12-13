@@ -2,6 +2,7 @@ name: kernel
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: [build.sh, '*.config', '*.c', '*.h', '*.py', package.sh, .github/workflows/build.yml]
 permissions:
   contents: read
