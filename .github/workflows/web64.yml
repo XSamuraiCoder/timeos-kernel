@@ -43,7 +43,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq flex bison libelf-dev bc zstd cpio libboost-program-options1.74.0 libmpc3 libmpfr6 libgmp10
+          sudo apt-get install -y -qq flex bison libelf-dev bc zstd cpio libboost-program-options1.74.0 libmpc3 libmpfr6 libgmp10 \
+            libncurses-dev libpng-dev libjpeg-dev libfreetype-dev zlib1g-dev bison
       - run: sh web64/build.sh "$PWD/work"
       - run: |
           curl -fsSL -o CEdev-Linux.tar.gz https://github.com/CE-Programming/toolchain/releases/download/v15.0/CEdev-Linux.tar.gz
@@ -58,7 +59,8 @@ jobs:
             expand_buf.cpp hash.cpp list.cpp parser.cpp storage.cpp errors.cpp bitmap.cpp modp_ascii.cpp opcodes_ez80.cpp -o ../spasm/bin/spasm)
           strip spasm/bin/spasm && cp src/inc/*.inc spasm/inc/ && tar czf spasm.tar.gz spasm
           mkdir out && cp work/bzImage out/
-          sh web64/initrd.sh CEdev-Linux.tar.gz ndless/ndless-sdk-linux-x86_64.tar.gz spasm.tar.gz out/initrd.gz
+          sh web64/tosh.sh tosh.tar.gz
+          sh web64/initrd.sh CEdev-Linux.tar.gz ndless/ndless-sdk-linux-x86_64.tar.gz spasm.tar.gz tosh.tar.gz out/initrd.gz
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v4

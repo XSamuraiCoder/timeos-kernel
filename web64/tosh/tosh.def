@@ -1,0 +1,1664 @@
+This file is tosh.def, from which is created tosh.c: the graphics builtins of tosh.
+
+$PRODUCES tosh.c
+
+$BUILTIN show
+$FUNCTION show_builtin
+$SHORT_DOC show file...
+Draw PNG or JPEG pictures on the screen. A file of - reads the picture
+from standard input:  curl -s URL | show -
+$END
+
+$BUILTIN chart
+$FUNCTION chart_builtin
+$SHORT_DOC chart [file...]
+Read "label number" lines from the files, or standard input, and draw a
+bar for each.
+$END
+
+$BUILTIN disks
+$FUNCTION disks_builtin
+$SHORT_DOC disks
+Draw how full each disk is.
+$END
+
+$BUILTIN files
+$FUNCTION files_builtin
+$SHORT_DOC files [-al1] [path...]
+List files with a drawn icon for each, like ls.
+
+Options:
+  -a    include names that start with a dot
+  -l    long form: permissions, size and date
+  -1    one name per line
+$END
+
+$BUILTIN gfxreset
+$FUNCTION gfxreset_builtin
+$SHORT_DOC gfxreset
+Give the text console its own font back.
+$END
+
+$BUILTIN tbar
+$FUNCTION tbar_builtin
+$SHORT_DOC tbar -p | tbar percent cells hour|ok
+Draw a progress bar with a clock, for scripts such as tpm.
+$END
+
+$BUILTIN ticon
+$FUNCTION ticon_builtin
+$SHORT_DOC ticon install|upgrade|remove|download|build
+Draw a small icon, two cells wide.
+$END
+
+$BUILTIN text
+$FUNCTION text_builtin
+$SHORT_DOC text [-f font] [-s lines] [-c colour] words...
+Write large text in any font.
+
+Options:
+  -f font    a file, or a name looked for in ~/.config/tosh/fonts and the
+             console fonts: .ttf .otf .psf .psf.gz .tfont
+  -s lines   height in terminal lines (default 3)
+  -c colour  red green yellow blue purple grey white, or #rrggbb
+$END
+
+$BUILTIN draw
+$FUNCTION draw_builtin
+$SHORT_DOC draw [file...]
+Draw a picture described by lines of text, from files or standard input.
+
+  size W H                 canvas in pixels (first line)
+  color NAME|#rrggbb       colour of what follows
+  rect X Y W H [ROUND]     filled box, with round corners
+  line X1 Y1 X2 Y2 [THICK]
+  circle X Y R             filled circle
+  ring X Y R [THICK]
+  font NAME [PIXELS]       font for text (see: help text)
+  text X Y words...
+  # a comment
+$END
+
+#include <config.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <poll.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <linux/kd.h>
+#include <setjmp.h>
+#include <png.h>
+#include <jpeglib.h>
+#include <zlib.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#include "../bashansi.h"
+#include "../builtins.h"
+#include "../shell.h"
+#include "common.h"
+#include "bashgetopt.h"
+#include <time.h>
+
+/* ---------------- canvas ---------------- */
+typedef struct { int w, h; unsigned char *p; } Canvas;      /* RGBA */
+#define RGB(r, g, b) (((unsigned)(r) << 16) | ((g) << 8) | (b))
+#define BLUE   RGB (95, 175, 255)
+#define GREEN  RGB (127, 216, 143)
+#define RED    RGB (255, 123, 114)
+#define PURPLE RGB (190, 140, 242)
+#define GREY   RGB (150, 160, 175)
+
+static Canvas
+cnew (int w, int h)
+{
+  Canvas c = { w, h, calloc ((size_t) w * h, 4) };
+  return c;
+}
+
+static void
+dot (Canvas *c, int x, int y, unsigned rgb)
+{
+  unsigned char *q;
+  if (x < 0 || y < 0 || x >= c->w || y >= c->h)
+    return;
+  q = c->p + 4 * ((size_t) y * c->w + x);
+  q[0] = rgb >> 16; q[1] = rgb >> 8; q[2] = rgb; q[3] = 255;
+}
+
+/* a filled rectangle with round corners of radius r */
+static void
+box (Canvas *c, int x, int y, int w, int h, int r, unsigned rgb)
+{
+  int i, j, dx, dy;
+  if (r > w / 2) r = w / 2;
+  if (r > h / 2) r = h / 2;
+  for (j = 0; j < h; j++)
+    for (i = 0; i < w; i++)
+      {
+	dx = i < r ? r - i : i >= w - r ? i - (w - r - 1) : 0;
+	dy = j < r ? r - j : j >= h - r ? j - (h - r - 1) : 0;
+	if (dx * dx + dy * dy <= r * r)
+	  dot (c, x + i, y + j, rgb);
+      }
+}
+
+static void
+line (Canvas *c, int x0, int y0, int x1, int y1, int t, unsigned rgb)
+{
+  int n = abs (x1 - x0) > abs (y1 - y0) ? abs (x1 - x0) : abs (y1 - y0), i;
+  for (i = 0; i <= n; i++)
+    box (c, x0 + (n ? (x1 - x0) * i / n : 0), y0 + (n ? (y1 - y0) * i / n : 0), t, t, t > 2 ? t / 2 : 0, rgb);	/* rounding 2x2 leaves nothing */
+}
+
+/* ---------------- the screen ---------------- */
+enum { G_TEXT, G_BLOCKS, G_SIXEL, G_VT };
+static int mode, cw = 8, ch = 16, cols = 80, rows = 24;
+
+static int vt_fd = 1;
+static void find_vt (void);
+
+/* Ask the terminal for its background colour (OSC 11) and whether it draws sixel (attribute 4 in its
+   answer to ESC [ c). Asked once per process. */
+static int term_bg[3] = { -1, -1, -1 };
+
+static int
+has_sixel (void)
+{
+  static const char question[] = "\033]11;?\033\\\033[c";
+  static int asked, yes;
+  struct termios old, raw;
+  struct pollfd pf;
+  char buf[256], *p;
+  int fd, n = 0, r, g, b;
+
+  if (asked)
+    return yes;
+  asked = 1;
+  if ((fd = open ("/dev/tty", O_RDWR | O_NOCTTY)) < 0)
+    return 0;
+  buf[0] = 0;
+  if (tcgetattr (fd, &old) == 0)
+    {
+      raw = old;
+      raw.c_lflag &= ~(ICANON | ECHO);
+      tcsetattr (fd, TCSANOW, &raw);
+      if (write (fd, question, sizeof question - 1) == sizeof question - 1)
+	{
+	  pf.fd = fd; pf.events = POLLIN;
+	  while (n < (int) sizeof (buf) - 1 && poll (&pf, 1, 300) > 0 && read (fd, buf + n, 1) == 1)
+	    {
+	      buf[++n] = 0;			/* the last answer is ESC [ ? ... c */
+	      if (buf[n - 1] == 'c' && strstr (buf, "\033[?") != 0)
+		break;
+	    }
+	}
+      tcsetattr (fd, TCSANOW, &old);
+    }
+  close (fd);
+  if ((p = strstr (buf, "]11;rgb:")) != 0 && sscanf (p + 8, "%2x%*[0-9a-fA-F]/%2x%*[0-9a-fA-F]/%2x", &r, &g, &b) == 3)
+    { term_bg[0] = r; term_bg[1] = g; term_bg[2] = b; }
+  if ((p = strstr (buf, "\033[?")) != 0)
+    for (p = strchr (p, ';'); p; p = strchr (p + 1, ';'))
+      if (atoi (p + 1) == 4)
+	yes = 1;
+  return yes;
+}
+
+static void
+screen_open (void)
+{
+  struct winsize ws;
+  struct console_font_op op;
+  char *want = get_string_value ("TOSH_GFX"), *term = get_string_value ("TERM");
+
+  cw = 8; ch = 16; cols = 80; rows = 24;
+  find_vt ();
+  if (ioctl (1, TIOCGWINSZ, &ws) == 0 && ws.ws_col)
+    {
+      cols = ws.ws_col; rows = ws.ws_row;
+      if (ws.ws_xpixel && ws.ws_ypixel)
+	{ cw = ws.ws_xpixel / ws.ws_col; ch = ws.ws_ypixel / ws.ws_row; }
+    }
+  memset (&op, 0, sizeof op);
+  op.op = KD_FONT_OP_GET; op.width = 32; op.height = 32; op.charcount = 512;
+
+  if (want && strcmp (want, "sixel") == 0)       { mode = G_SIXEL; if (isatty (1)) has_sixel (); }
+  else if (want && strcmp (want, "blocks") == 0) mode = G_BLOCKS;
+  else if (!isatty (1) || (term && strcmp (term, "dumb") == 0) || (want && strcmp (want, "text") == 0))
+    mode = G_TEXT;
+  else if (ioctl (vt_fd, KDFONTOP, &op) == 0)    { mode = G_VT; cw = op.width; ch = op.height; }
+  else                                           mode = has_sixel () ? G_SIXEL : G_BLOCKS;
+}
+
+/* --- sixel: terminal windows --- */
+/* Give every pixel a colour number (-1: leave alone). Colours are kept to the nearest percent, which is
+   all sixel can express; a picture with more than 256 of them is rounded more coarsely until it fits.
+   Transparent pixels take the terminal's background colour: Konsole would paint them black. */
+static int
+palette (const Canvas *c, short *index, unsigned *colour)
+{
+  static const int steps[] = { 1, 4, 10, 17, 20, 25 };
+  size_t i, total = (size_t) c->w * c->h;
+  int try, n = 0, k, last = 0;
+
+  for (try = 0; try < 6; try++)
+    {
+      int step = steps[try];
+      for (i = 0, n = 0; i < total; i++)
+	{
+	  const unsigned char *q = c->p + 4 * i;
+	  int v[3], j;
+	  unsigned key;
+	  if (q[3] < 128 && term_bg[0] < 0)
+	    { index[i] = -1; continue; }
+	  for (j = 0; j < 3; j++)
+	    {
+	      v[j] = ((q[3] < 128 ? term_bg[j] : q[j]) * 100 + 127) / 255;
+	      v[j] = (v[j] + step / 2) / step * step;
+	      if (v[j] > 100) v[j] = 100;
+	    }
+	  key = v[0] << 16 | v[1] << 8 | v[2];
+	  if (n && colour[last] == key)
+	    k = last;
+	  else
+	    for (k = 0; k < n && colour[k] != key; k++)
+	      ;
+	  if (k == n)
+	    {
+	      if (n == 256)
+		break;
+	      colour[n++] = key;
+	    }
+	  index[i] = last = k;
+	}
+      if (i == total)
+	break;
+    }
+  return n;
+}
+
+static void
+sixel (const Canvas *c)
+{
+  int x, y, k, i, bits, run, last, n;
+  unsigned colour[256];
+  short *index = malloc (sizeof *index * (size_t) c->w * c->h);
+  unsigned char used[256];
+
+  n = palette (c, index, colour);
+  printf ("\033P0;1;0q\"1;1;%d;%d", c->w, c->h);
+  for (i = 0; i < n; i++)
+    printf ("#%d;2;%u;%u;%u", i, colour[i] >> 16, colour[i] >> 8 & 255, colour[i] & 255);
+  for (y = 0; y < c->h; y += 6)
+    {
+      memset (used, 0, sizeof used);
+      for (i = y * c->w; i < c->w * (y + 6 < c->h ? y + 6 : c->h); i++)
+	if (index[i] >= 0)
+	  used[index[i]] = 1;
+      for (k = 0; k < n; k++)
+	{
+	  if (!used[k])
+	    continue;
+	  printf ("#%d", k);
+	  for (x = 0, run = 0, last = -1; x <= c->w; x++)
+	    {
+	      for (bits = 0, i = 0; x < c->w && i < 6 && y + i < c->h; i++)
+		if (index[(y + i) * c->w + x] == k)
+		  bits |= 1 << i;
+	      if (x < c->w && bits == last)
+		{ run++; continue; }
+	      if (run > 3) printf ("!%d%c", run, 63 + last);
+	      else while (run-- > 0) putchar (63 + last);
+	      last = bits; run = 1;
+	    }
+	  putchar ('$');
+	}
+      putchar ('-');
+    }
+  fputs ("\033\\", stdout);
+  free (index);
+}
+
+/* --- the text console: pictures are built from characters whose shapes we load into the font --- */
+#define FONT_BYTES (512 * 32 * 4)
+#define FIRST_TILE 256			/* glyphs 256..511 are ours */
+#define PUA 0xE000			/* and are reached as U+E000..U+E0FF */
+
+/* The descriptor to use for console ioctls. Under sudo, output goes through a pseudo-terminal, so
+   when TERM says "linux" we look up the process chain for the virtual console behind it. */
+static int
+ancestor_tty (int want_major)
+{
+  int pid = getppid (), hops;
+  for (hops = 0; pid > 1 && hops < 16; hops++)
+    {
+      char path[64], buf[512], *p;
+      int fd, n, ppid, tty;
+      snprintf (path, sizeof path, "/proc/%d/stat", pid);
+      if ((fd = open (path, O_RDONLY)) < 0)
+	break;
+      n = read (fd, buf, sizeof buf - 1);
+      close (fd);
+      if (n <= 0)
+	break;
+      buf[n] = 0;
+      if ((p = strrchr (buf, ')')) == 0 || sscanf (p + 1, " %*c %d %*d %*d %d", &ppid, &tty) != 2)
+	break;
+      if (((tty >> 8) & 0xfff) == want_major && (tty & 0xff) < 64)
+	return tty & 0xff;
+      pid = ppid;
+    }
+  return -1;
+}
+
+static void
+find_vt (void)
+{
+  struct console_font_op op;
+  char *term = get_string_value ("TERM"), path[32];
+  int n, fd;
+
+  if (vt_fd != 1 || !term || strcmp (term, "linux") || !isatty (1))
+    return;
+  memset (&op, 0, sizeof op);
+  op.op = KD_FONT_OP_GET; op.width = 32; op.height = 32; op.charcount = 512;
+  if (ioctl (1, KDFONTOP, &op) == 0 || (n = ancestor_tty (4)) < 1)
+    return;
+  snprintf (path, sizeof path, "/dev/tty%d", n);
+  if ((fd = open (path, O_RDWR | O_NOCTTY | O_CLOEXEC)) >= 0)
+    vt_fd = fd;
+}
+
+static char *
+state_path (const char *name)
+{
+  static char path[512];
+  char *dir = get_string_value ("XDG_RUNTIME_DIR"), *tty = ttyname (vt_fd);
+  if (geteuid () == 0)				/* never a path that other users can write to */
+    dir = "/run";
+  snprintf (path, sizeof path, "%s/tosh-%d-%s.%s", dir ? dir : "/tmp", (int) getuid (),
+	    tty ? strrchr (tty, '/') + 1 : "tty", name);
+  return path;
+}
+
+static int
+font_op (int op_code, unsigned char *data, int *w, int *h, int *count)
+{
+  struct console_font_op op;
+  memset (&op, 0, sizeof op);
+  op.op = op_code; op.width = *w; op.height = *h; op.charcount = *count; op.data = data;
+  if (ioctl (vt_fd, KDFONTOP, &op) < 0)
+    return -1;
+  *w = op.width; *h = op.height; *count = op.charcount;
+  return 0;
+}
+
+/* First use: save the font and its character map, widen the font to 512 glyphs and map ours. */
+static int
+console_prepare (unsigned char *font, int *w, int *h)
+{
+  struct unimapdesc map;
+  struct unimapinit init = { 0, 0, 0 };
+  struct unipair *pairs;
+  int count = 512, n, i, fd;
+
+  *w = 32; *h = 32;
+  if (font_op (KD_FONT_OP_GET, font, w, h, &count) < 0)
+    return -1;
+  if (count == 512 && access (state_path ("font"), R_OK) == 0)
+    return 0;						/* prepared earlier */
+
+  pairs = malloc (sizeof *pairs * 4096);
+  map.entry_ct = 4096; map.entries = pairs;
+  if (ioctl (vt_fd, GIO_UNIMAP, &map) < 0)
+    goto fail;
+  n = map.entry_ct;
+  if ((fd = open (state_path ("font"), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600)) < 0)
+    goto fail;
+  if (write (fd, w, sizeof *w) < 0 || write (fd, h, sizeof *h) < 0 || write (fd, &count, sizeof count) < 0 ||
+      write (fd, &n, sizeof n) < 0 || write (fd, font, FONT_BYTES) < 0 || write (fd, pairs, n * sizeof *pairs) < 0)
+    { close (fd); goto fail; }
+  close (fd);
+
+  memset (font + count * 32 * ((*w + 7) / 8), 0, (512 - count) * 32 * ((*w + 7) / 8));
+  count = 512;
+  if (font_op (KD_FONT_OP_SET, font, w, h, &count) < 0)
+    goto fail;
+  for (i = 0, count = 0; i < n; i++)
+    if (pairs[i].unicode < PUA || pairs[i].unicode > PUA + 255)
+      pairs[count++] = pairs[i];
+  for (i = 0; i < 256 && count < 4096; i++, count++)
+    { pairs[count].unicode = PUA + i; pairs[count].fontpos = FIRST_TILE + i; }
+  map.entry_ct = count;
+  if (ioctl (vt_fd, PIO_UNIMAPCLR, &init) < 0 || ioctl (vt_fd, PIO_UNIMAP, &map) < 0)
+    goto fail;
+  free (pairs);
+  return 0;
+fail:
+  free (pairs);
+  unlink (state_path ("font"));
+  return -1;
+}
+
+static const unsigned vga[7] = { RGB (255,85,85), RGB (85,255,85), RGB (255,255,85), RGB (85,85,255),
+				 RGB (255,85,255), RGB (85,255,255), RGB (230,230,230) };
+static int
+nearest (int r, int g, int b)
+{
+  /* by hue: which channels are strong compared with the strongest */
+  int top = r > g ? (r > b ? r : b) : (g > b ? g : b), low = r < g ? (r < b ? r : b) : (g < b ? g : b);
+  int bits;
+  if (top - low < 60)
+    return 7;
+  bits = (r > low + (top - low) / 2) | (g > low + (top - low) / 2) << 1 | (b > low + (top - low) / 2) << 2;
+  return bits >= 1 && bits <= 7 ? bits : 7;
+}
+
+/* draw a canvas of whole character cells at the cursor; dither: photos, as opposed to flat drawings */
+static int
+console_draw (const Canvas *c, int dither)
+{
+  static const int bayer[4][4] = { {0,8,2,10}, {12,4,14,6}, {3,11,1,9}, {15,7,13,5} };
+  unsigned char *font = malloc (FONT_BYTES), tile[128];
+  int w, h, count = 512, next = 0, tx, ty, x, y, t, stride, fd, ncx, ncy, r, g, b, on, colour, added = 0;
+
+  if (console_prepare (font, &w, &h) < 0)
+    { free (font); return -1; }
+  stride = (w + 7) / 8;
+  if ((fd = open (state_path ("next"), O_RDONLY | O_NOFOLLOW)) >= 0)
+    { if (read (fd, &next, sizeof next) != sizeof next) next = 0; close (fd); }
+  ncx = c->w / w; ncy = c->h / h;
+  for (ty = 0; ty < ncy; ty++)
+    {
+      for (tx = 0; tx < ncx; tx++)
+	{
+	  memset (tile, 0, sizeof tile);
+	  r = g = b = on = 0;
+	  for (y = 0; y < h && y < 32; y++)
+	    for (x = 0; x < w; x++)
+	      {
+		const unsigned char *q = c->p + 4 * ((size_t) (ty * h + y) * c->w + tx * w + x);
+		int lit = q[3] >= 128;
+		if (lit && dither)
+		  lit = (q[0] * 3 + q[1] * 6 + q[2]) / 10 > bayer[y & 3][x & 3] * 12 + 56;	/* dark stays dark */
+		if (!lit)
+		  continue;
+		tile[y * stride + x / 8] |= 0x80 >> (x % 8);
+		r += q[0]; g += q[1]; b += q[2]; on++;
+	      }
+	  if (!on)
+	    { putchar (' '); continue; }
+	  for (t = 0; t < 256; t++)			/* a shape already loaded is shared */
+	    if (memcmp (font + (FIRST_TILE + t) * 32 * stride, tile, h * stride) == 0)
+	      break;
+	  if (t == 256)
+	    {
+	      t = next; next = (next + 1) % 256;	/* oldest first; very old pictures change */
+	      memset (font + (FIRST_TILE + t) * 32 * stride, 0, 32 * stride);
+	      memcpy (font + (FIRST_TILE + t) * 32 * stride, tile, h * stride);
+	      added = 1;
+	    }
+	  colour = nearest (r / on, g / on, b / on);
+	  /* U+E000+t as UTF-8. Normal colours: with 512 glyphs the bright bit selects the glyph bank. */
+	  printf ("\033[%dm\xee%c%c\033[39m", 30 + colour, 0x80 + (t >> 6), 0x80 + (t & 63));
+	}
+      if (ty + 1 < ncy)
+	printf ("\033[%dD\033[B", ncx);
+    }
+  count = 512;
+  if (added)
+    font_op (KD_FONT_OP_SET, font, &w, &h, &count);
+  if ((fd = open (state_path ("next"), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600)) >= 0)
+    { if (write (fd, &next, sizeof next) < 0) {} close (fd); }
+  if (ncy > 1)
+    printf ("\033[%dA", ncy - 1);
+  free (font);
+  return 0;
+}
+
+/* --- plain terminals without sixel: two coloured half blocks per cell --- */
+static void
+blocks (const Canvas *c, int ncx, int ncy)
+{
+  int tx, ty, half, x, y, rgb[2][4];
+  for (ty = 0; ty < ncy; ty++)
+    {
+      for (tx = 0; tx < ncx; tx++)
+	{
+	  for (half = 0; half < 2; half++)
+	    {
+	      long r = 0, g = 0, b = 0, n = 0, total = 0;
+	      for (y = ty * ch + half * ch / 2; y < ty * ch + (half + 1) * ch / 2 && y < c->h; y++)
+		for (x = tx * cw; x < (tx + 1) * cw && x < c->w; x++, total++)
+		  {
+		    const unsigned char *q = c->p + 4 * ((size_t) y * c->w + x);
+		    if (q[3] >= 128) { r += q[0]; g += q[1]; b += q[2]; n++; }
+		  }
+	      rgb[half][3] = total && n * 4 >= total;
+	      if (n) { rgb[half][0] = r / n; rgb[half][1] = g / n; rgb[half][2] = b / n; }
+	    }
+	  if (rgb[0][3] && rgb[1][3])
+	    printf ("\033[38;2;%d;%d;%d;48;2;%d;%d;%dm▀", rgb[0][0], rgb[0][1], rgb[0][2], rgb[1][0], rgb[1][1], rgb[1][2]);
+	  else if (rgb[0][3] || rgb[1][3])
+	    {
+	      half = rgb[1][3];
+	      printf ("\033[38;2;%d;%d;%dm%s", rgb[half][0], rgb[half][1], rgb[half][2], half ? "▄" : "▀");
+	    }
+	  else
+	    putchar (' ');
+	  fputs ("\033[0m", stdout);
+	}
+      if (ty + 1 < ncy)
+	printf ("\033[%dD\033[B", ncx);
+    }
+  if (ncy > 1)
+    printf ("\033[%dA", ncy - 1);
+}
+
+/* Draw at the cursor. The cursor ends just right of the picture, on its top row. */
+static void
+draw (const Canvas *c, int dither)
+{
+  int ncx = c->w / cw, ncy = c->h / ch, i;
+  /* Make room first, so nothing scrolls while drawing. Sixel leaves the cursor on the line below the
+     picture, so that one is needed too: without it a picture on the bottom line scrolls the screen and
+     the saved cursor position is then wrong. ESC D moves down but keeps the column. */
+  int room = mode == G_SIXEL ? ((c->h + 5) / 6 * 6 + ch - 1) / ch : ncy - 1;	/* sixel comes in 6 pixel strips */
+  for (i = 0; i < room; i++)
+    fputs ("\033D", stdout);
+  if (room > 0)
+    printf ("\033[%dA", room);
+  fflush (stdout);
+  if (mode == G_SIXEL)
+    {
+      fputs ("\0337", stdout);
+      sixel (c);
+      printf ("\0338\033[%dC", ncx);
+    }
+  else if (mode == G_VT && console_draw (c, dither) == 0)
+    ;
+  else
+    blocks (c, ncx, ncy);
+}
+
+static void
+newlines (int n)
+{
+  while (n-- > 0)
+    putchar ('\n');
+}
+
+/* ---------------- pictures from files ---------------- */
+struct jerr { struct jpeg_error_mgr m; jmp_buf jump; };
+static void jfail (j_common_ptr c) { longjmp (((struct jerr *) c->err)->jump, 1); }
+
+static int
+load (const char *path, Canvas *out)
+{
+  png_image img;
+  memset (&img, 0, sizeof img);
+  img.version = PNG_IMAGE_VERSION;
+  if (png_image_begin_read_from_file (&img, path))
+    {
+      img.format = PNG_FORMAT_RGBA;
+      if (img.width > 12000 || img.height > 12000)
+	{ png_image_free (&img); return -1; }
+      *out = cnew (img.width, img.height);
+      if (out->p && png_image_finish_read (&img, 0, out->p, 0, 0))
+	return 0;
+      free (out->p);
+      return -1;
+    }
+  else
+    {
+      struct jpeg_decompress_struct d;
+      struct jerr err;
+      unsigned char *row = 0;
+      FILE *f = fopen (path, "rb");
+      int x;
+      if (!f)
+	return -1;
+      out->p = 0;
+      d.err = jpeg_std_error (&err.m);
+      err.m.error_exit = jfail;
+      if (setjmp (err.jump))
+	{ jpeg_destroy_decompress (&d); fclose (f); free (out->p); return -1; }
+      jpeg_create_decompress (&d);
+      jpeg_stdio_src (&d, f);
+      jpeg_read_header (&d, TRUE);
+      d.out_color_space = JCS_RGB;
+      jpeg_start_decompress (&d);
+      if (d.output_width > 12000 || d.output_height > 12000)
+	jfail ((j_common_ptr) &d);
+      *out = cnew (d.output_width, d.output_height);
+      row = (*d.mem->alloc_small) ((j_common_ptr) &d, JPOOL_IMAGE, d.output_width * 3);
+      while (d.output_scanline < d.output_height)
+	{
+	  int y = d.output_scanline;
+	  jpeg_read_scanlines (&d, &row, 1);
+	  for (x = 0; x < out->w; x++)
+	    dot (out, x, y, RGB (row[3 * x], row[3 * x + 1], row[3 * x + 2]));
+	}
+      jpeg_finish_decompress (&d);
+      jpeg_destroy_decompress (&d);
+      fclose (f);
+      return 0;
+    }
+}
+
+/* a pipe cannot be rewound, as trying PNG and then JPEG needs: keep it in a temporary file */
+static int
+load_stdin (Canvas *out)
+{
+  char path[] = "/tmp/tosh-in-XXXXXX", buf[65536];
+  int fd = mkstemp (path), n, status = -1;
+  size_t total = 0;
+  if (fd < 0)
+    return -1;
+  while ((n = read (0, buf, sizeof buf)) > 0 && (total += n) < (64u << 20) && write (fd, buf, n) == n)
+    ;
+  close (fd);
+  if (n == 0)
+    status = load (path, out);
+  unlink (path);
+  return status;
+}
+
+int
+show_builtin (WORD_LIST *list)
+{
+  int status = EXECUTION_SUCCESS;
+  if (no_options (list))
+    return EX_USAGE;
+  list = loptend;
+  if (!list)
+    { builtin_usage (); return EX_USAGE; }
+  screen_open ();
+  for (; list; list = list->next)
+    {
+      Canvas in, out;
+      int maxw, maxh, w, h, x, y, k;
+      if ((strcmp (list->word->word, "-") ? load (list->word->word, &in) : load_stdin (&in)) < 0)
+	{ builtin_error ("%s: cannot read as PNG or JPEG", list->word->word); status = EXECUTION_FAILURE; continue; }
+      if (mode == G_TEXT)
+	{ printf ("%s: %d x %d picture\n", list->word->word, in.w, in.h); free (in.p); continue; }
+      /* fit into the screen; the console has only 256 shapes to build a picture from */
+      maxw = (cols - 1) * cw; maxh = (rows > 6 ? rows - 4 : 3) * ch;
+      if (mode == G_VT)
+	{ if (maxw > 32 * cw) maxw = 32 * cw; if (maxh > 8 * ch) maxh = 8 * ch;	/* at most 256 cells */ }
+      w = in.w < maxw ? in.w : maxw;
+      h = (long) in.h * w / in.w;
+      if (h > maxh)
+	{ h = maxh; w = (long) in.w * h / in.h; }
+      if (w < 1) w = 1;
+      if (h < 1) h = 1;
+      out = cnew ((w + cw - 1) / cw * cw, (h + ch - 1) / ch * ch);
+      for (y = 0; y < h; y++)
+	for (x = 0; x < w; x++)
+	  {
+	    /* the average of the source pixels this one covers */
+	    int x0 = (long) x * in.w / w, x1 = (long) (x + 1) * in.w / w, y0 = (long) y * in.h / h,
+		y1 = (long) (y + 1) * in.h / h, i, j;
+	    long sum[4] = { 0, 0, 0, 0 }, n = 0;
+	    for (j = y0; j < (y1 > y0 ? y1 : y0 + 1); j++)
+	      for (i = x0; i < (x1 > x0 ? x1 : x0 + 1); i++, n++)
+		for (k = 0; k < 4; k++)
+		  sum[k] += in.p[4 * ((size_t) j * in.w + i) + k];
+	    for (k = 0; k < 4; k++)
+	      out.p[4 * ((size_t) y * out.w + x) + k] = sum[k] / n;
+	  }
+      draw (&out, 1);
+      newlines (out.h / ch);
+      free (in.p); free (out.p);
+    }
+  fflush (stdout);
+  return status;
+}
+
+/* ---------------- bars ---------------- */
+/* names come from files and other programs: never send their control characters to the terminal */
+static void
+label (const char *s, int width)
+{
+  int n = 0;
+  for (; *s && (!width || n < width); s++)	/* width 0: all of it */
+    {
+      unsigned char c = *s;
+      if ((c & 0xc0) != 0x80)
+	n++;
+      putchar (c < 32 || c == 127 ? '?' : c);
+    }
+  while (n++ < width)
+    putchar (' ');
+}
+
+static void
+bar (const char *name, int namew, double frac, unsigned rgb, const char *text)
+{
+  int n = cols - namew - (int) strlen (text) - 4, i;
+  if (n > 40) n = 40;
+  if (n < 5) n = 5;
+  if (frac < 0) frac = 0;
+  if (frac > 1) frac = 1;
+  label (name, namew);
+  putchar (' ');
+  if (mode == G_TEXT)
+    for (i = 0; i < n; i++)
+      putchar (i < (int) (frac * n + .5) ? '#' : '.');
+  else
+    {
+      Canvas c = cnew (n * cw, ch);
+      int y = ch / 4, h = ch - 2 * y, w = frac * c.w, t = ch > 20 ? 2 : 1;
+      box (&c, 0, y, c.w, h, h / 2, GREY);			/* an outlined track ... */
+      for (i = t; i < c.w - t; i++)
+	{ int j; for (j = y + t; j < y + h - t; j++) c.p[4 * ((size_t) j * c.w + i) + 3] = 0; }
+      if (frac > 0)						/* ... filled as far as the value goes */
+	box (&c, 0, y, w < h ? h : w, h, h / 2, rgb);
+      draw (&c, 0);
+      free (c.p);
+    }
+  printf (" %s\n", text);
+}
+
+int
+chart_builtin (WORD_LIST *list)
+{
+  char *names[200], line_[512], text[32];
+  double values[200], top = 0;
+  int n = 0, i, namew = 1, status = EXECUTION_SUCCESS;
+  FILE *in;
+
+  if (no_options (list))
+    return EX_USAGE;
+  list = loptend;
+  do
+    {
+      in = list ? fopen (list->word->word, "r") : fdopen (dup (0), "r");
+      if (!in)
+	{
+	  if (list) file_error (list->word->word);
+	  status = EXECUTION_FAILURE;
+	}
+      while (in && n < 200 && fgets (line_, sizeof line_, in))
+    {
+      char *end = line_ + strlen (line_), *p, *stop;
+      while (end > line_ && (isspace ((unsigned char) end[-1]) || end[-1] == '%'))
+	*--end = 0;
+      for (p = end; p > line_ && !isspace ((unsigned char) p[-1]) && !strchr (":,=", p[-1]); p--)
+	;
+      values[n] = strtod (p, &stop);
+      if (stop == p || *stop || !(values[n] >= 0 && values[n] < 1e300))
+	continue;
+      while (p > line_ && (isspace ((unsigned char) p[-1]) || strchr (":,=", p[-1])))
+	p--;
+      *p = 0;
+      for (p = line_; isspace ((unsigned char) *p); p++)
+	;
+      names[n] = strdup (p);
+      if ((int) strlen (p) > namew) namew = strlen (p);
+      if (values[n] > top) top = values[n];
+      n++;
+    }
+      if (in)
+	fclose (in);
+    }
+  while (list && (list = list->next));
+  if (!n)
+    { builtin_error ("needs lines like \"name 42\""); return EXECUTION_FAILURE; }
+  screen_open ();
+  if (namew > 30) namew = 30;
+  for (i = 0; i < n; i++)
+    {
+      snprintf (text, sizeof text, "%g", values[i]);
+      bar (names[i], namew, top > 0 ? values[i] / top : 0, BLUE, text);
+      free (names[i]);
+    }
+  fflush (stdout);
+  return status;
+}
+
+int
+disks_builtin (WORD_LIST *list)
+{
+  char dev[256], mnt[256], seen[64][256], text[64];
+  int n = 0, i;
+  FILE *f;
+
+  if (no_options (list))
+    return EX_USAGE;
+  f = fopen ("/proc/mounts", "r");
+  if (!f)
+    return EXECUTION_FAILURE;
+  screen_open ();
+  while (n < 64 && fscanf (f, "%255s %255s %*[^\n]", dev, mnt) == 2)
+    {
+      struct statvfs s;
+      double used, all;
+      if (strncmp (dev, "/dev/", 5))
+	continue;
+      for (i = 0; i < n && strcmp (seen[i], dev); i++)
+	;
+      if (i < n || statvfs (mnt, &s) < 0 || !s.f_blocks)
+	continue;
+      strcpy (seen[n++], dev);
+      used = (double) (s.f_blocks - s.f_bfree);
+      all = used + s.f_bavail;				/* as df counts it */
+      snprintf (text, sizeof text, "%3.0f%%  %.1f GB free", 100 * used / all,
+		(double) s.f_bavail * s.f_frsize / (1 << 30));
+      bar (mnt, 16, used / all, used / all > .9 ? RED : BLUE, text);
+    }
+  fclose (f);
+  fflush (stdout);
+  return EXECUTION_SUCCESS;
+}
+
+/* ---------------- folders ---------------- */
+enum { FOLDER, PICTURE, PROGRAM, PLAIN };
+
+/* an icon two cells wide and one tall, drawn from rectangles and lines */
+static Canvas
+icon (int kind)
+{
+  Canvas c = cnew (2 * cw, ch);
+  int s = ch - 2, x = (c.w - s) / 2, t = ch > 20 ? 2 : 1;
+  if (kind == FOLDER)
+    {
+      box (&c, 1, 2, c.w * 2 / 5, ch / 3, 2, BLUE);
+      box (&c, 1, ch / 4 + 1, c.w - 2, ch - ch / 4 - 3, 2, BLUE);
+    }
+  else
+    {
+      unsigned col = kind == PICTURE ? PURPLE : kind == PROGRAM ? GREEN : GREY;
+      int x1 = x + s * 3 / 4, f = s / 4, y1 = ch - 2;
+      line (&c, x, 1, x1 - f, 1, t, col); line (&c, x1 - f, 1, x1, 1 + f, t, col);
+      line (&c, x1, 1 + f, x1, y1, t, col); line (&c, x1, y1, x, y1, t, col); line (&c, x, y1, x, 1, t, col);
+      if (kind == PICTURE)
+	{
+	  line (&c, x + 2, y1 - 2, x + s / 3, ch / 2, t, col); line (&c, x + s / 3, ch / 2, x1 - 2, y1 - 2, t, col);
+	}
+      else if (kind == PROGRAM)
+	{
+	  line (&c, x + 2, ch / 3, x + s / 3, ch / 2, t, col); line (&c, x + s / 3, ch / 2, x + 2, ch * 2 / 3, t, col);
+	}
+      else
+	{
+	  line (&c, x + 2, ch / 2, x1 - 2, ch / 2, t, col); line (&c, x + 2, ch * 2 / 3, x1 - 2, ch * 2 / 3, t, col);
+	}
+    }
+  return c;
+}
+
+static const char *folder_;
+static int
+is_dir (const char *name)
+{
+  char path[4096];
+  struct stat st;
+  snprintf (path, sizeof path, "%s/%s", folder_, name);
+  return stat (path, &st) == 0 && S_ISDIR (st.st_mode);
+}
+static int visible (const struct dirent *e) { return e->d_name[0] != '.'; }
+static int all_but_dots (const struct dirent *e) { return strcmp (e->d_name, ".") && strcmp (e->d_name, ".."); }
+static int
+folders_first (const struct dirent **a, const struct dirent **b)
+{
+  int d = is_dir ((*b)->d_name) - is_dir ((*a)->d_name);
+  return d ? d : strcasecmp ((*a)->d_name, (*b)->d_name);
+}
+
+/* one entry: its long details if asked for, its icon, its name padded to width */
+static void
+entry (const char *path, const char *name, int longform, int width)
+{
+  const char *ext = strrchr (name, '.');
+  struct stat st, ln;
+  int kind;
+
+  if (stat (path, &st) < 0)
+    st.st_mode = 0;
+  if (lstat (path, &ln) < 0)
+    memset (&ln, 0, sizeof ln);
+  kind = S_ISDIR (st.st_mode) ? FOLDER
+       : ext && (!strcasecmp (ext, ".png") || !strcasecmp (ext, ".jpg") || !strcasecmp (ext, ".jpeg")) ? PICTURE
+       : st.st_mode & 0111 ? PROGRAM : PLAIN;
+  if (longform)
+    {
+      static const char *rwx = "rwxrwxrwx";
+      char when[32] = "";
+      struct tm *tm = localtime (&ln.st_mtime);
+      int i;
+      putchar (S_ISLNK (ln.st_mode) ? 'l' : S_ISDIR (ln.st_mode) ? 'd' : '-');
+      for (i = 0; i < 9; i++)
+	putchar (ln.st_mode & (0400 >> i) ? rwx[i] : '-');
+      if (tm)
+	strftime (when, sizeof when, "%b %e %H:%M", tm);
+      printf (" %10lld %s ", (long long) ln.st_size, when);
+    }
+  if (mode != G_TEXT)
+    {
+      Canvas c = icon (kind);
+      draw (&c, 0);
+      free (c.p);
+      putchar (' ');
+    }
+  label (name, width);
+  if (longform && S_ISLNK (ln.st_mode))
+    {
+      char to[4096];
+      ssize_t n = readlink (path, to, sizeof to - 1);
+      if (n > 0)
+	{ to[n] = 0; fputs (" -> ", stdout); label (to, strlen (to)); }
+    }
+}
+
+int
+files_builtin (WORD_LIST *list)
+{
+  struct dirent **e;
+  int n, i, per, width, opt, all = 0, longform = 0, single = 0, status = EXECUTION_SUCCESS, many;
+
+  reset_internal_getopt ();
+  while ((opt = internal_getopt (list, "al1")) != -1)
+    switch (opt)
+      {
+      case 'a': all = 1; break;
+      case 'l': longform = 1; break;
+      case '1': single = 1; break;
+      CASE_HELPOPT;
+      default: builtin_usage (); return EX_USAGE;
+      }
+  list = loptend;
+  many = list && list->next;
+  screen_open ();
+  do
+    {
+      const char *arg = list ? list->word->word : ".";
+      struct stat st;
+      if (stat (arg, &st) < 0)
+	{ file_error (arg); status = EXECUTION_FAILURE; continue; }
+      if (!S_ISDIR (st.st_mode))
+	{ entry (arg, arg, longform, 0); putchar ('\n'); continue; }
+      folder_ = arg;
+      if ((n = scandir (arg, &e, all ? all_but_dots : visible, folders_first)) < 0)
+	{ file_error (arg); status = EXECUTION_FAILURE; continue; }
+      if (many)
+	{ label (arg, strlen (arg)); puts (":"); }
+      for (i = 0, width = 1; i < n; i++)
+	if ((int) strlen (e[i]->d_name) > width)
+	  width = strlen (e[i]->d_name);
+      if (width > 40) width = 40;
+      per = single || longform || mode == G_TEXT ? 1 : cols / (width + 5);
+      if (per < 1) per = 1;
+      for (i = 0; i < n; i++)
+	{
+	  char path[4096];
+	  int last = (i + 1) % per == 0 || i == n - 1;
+	  snprintf (path, sizeof path, "%s/%s", arg, e[i]->d_name);
+	  entry (path, e[i]->d_name, longform, per == 1 ? 0 : width);
+	  if (last) putchar ('\n');
+	  else fputs ("  ", stdout);
+	  free (e[i]);
+	}
+      free (e);
+    }
+  while (list && (list = list->next));
+  fflush (stdout);
+  return status;
+}
+
+/* ---------------- progress, for tpm ---------------- */
+/* can real pixels be drawn here, in place? the text console, or sixel with a known cell size */
+static int
+pixels (void)
+{
+  struct winsize ws;
+  screen_open ();
+  if (mode == G_VT)
+    return 1;
+  return mode == G_SIXEL && ioctl (1, TIOCGWINSZ, &ws) == 0 && ws.ws_xpixel && ws.ws_ypixel;
+}
+
+static void
+clock_face (Canvas *c, int x0, int hour, unsigned rgb)
+{
+  static const int sine[12] = { 0, 50, 87, 100, 87, 50, 0, -50, -87, -100, -87, -50 };
+  int w = 2 * cw, d = (w < ch ? w : ch) - 2, r = d / 2, cx = x0 + w / 2, cy = ch / 2, x, y, t = ch > 20 ? 2 : 1;
+  for (y = -r; y <= r; y++)
+    for (x = -r; x <= r; x++)
+      if (x * x + y * y <= r * r && x * x + y * y >= (r - t - 1) * (r - t - 1))
+	dot (c, cx + x, cy + y, rgb);
+  line (c, cx, cy, cx + sine[hour] * (r - 3) / 100, cy - sine[(hour + 3) % 12] * (r - 3) / 100, t, rgb);
+}
+
+static void ink (Canvas *c, int x, int y, unsigned rgb, int cover);
+
+/* Google's Material Icons (Apache 2.0), drawn centred in the two cells at x0.  -1: no font, draw our own. */
+static int
+material (Canvas *c, int x0, unsigned code, unsigned rgb)
+{
+  static FT_Library lib;
+  static FT_Face face;
+  static int state;			/* 0 not tried, 1 open, -1 missing */
+  FT_GlyphSlot g;
+  int size, x, y, ox, oy;
+
+  if (state == 0)
+    {
+      char own[1024], *home = get_string_value ("HOME");
+      state = -1;
+      if (FT_Init_FreeType (&lib) == 0)
+	{
+	  if (FT_New_Face (lib, "/usr/share/tosh/fonts/MaterialIcons-Regular.ttf", 0, &face) == 0)
+	    state = 1;
+	  else if (home && geteuid () != 0)	/* a build in the home folder; root never reads a user's file */
+	    {
+	      snprintf (own, sizeof own, "%s/.local/share/tosh/fonts/MaterialIcons-Regular.ttf", home);
+	      if (FT_New_Face (lib, own, 0, &face) == 0)
+		state = 1;
+	    }
+	}
+    }
+  size = ch + 1 < 2 * cw ? ch + 1 : 2 * cw;	/* the glyphs keep a little margin of their own */
+  if (state < 0 || FT_Set_Pixel_Sizes (face, 0, size) || FT_Load_Char (face, code, FT_LOAD_RENDER))
+    return -1;
+  g = face->glyph;
+  if (g->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || !g->bitmap.width)
+    return -1;
+  ox = x0 + (2 * cw - (int) g->bitmap.width) / 2;
+  oy = (ch - (int) g->bitmap.rows) / 2;
+  for (y = 0; y < (int) g->bitmap.rows; y++)
+    for (x = 0; x < (int) g->bitmap.width; x++)
+      ink (c, ox + x, oy + y, rgb, g->bitmap.buffer[y * g->bitmap.pitch + x]);
+  return 0;
+}
+
+int
+tbar_builtin (WORD_LIST *list)
+{
+  int percent, n, hour = -1, i, j, y, h, t, w;
+  Canvas c;
+
+  if (list && strcmp (list->word->word, "-p") == 0)
+    {
+      if (!pixels ())
+	return EXECUTION_FAILURE;
+      if (mode == G_SIXEL)
+	bind_variable ("TOSH_GFX", "sixel", 0);	/* ask the terminal only once */
+      return EXECUTION_SUCCESS;
+    }
+  if (!list || !list->next || !list->next->next)
+    { builtin_usage (); return EX_USAGE; }
+  percent = atoi (list->word->word);
+  n = atoi (list->next->word->word);
+  if (strcmp (list->next->next->word->word, "ok"))
+    hour = abs (atoi (list->next->next->word->word)) % 12;
+  if (percent < 0) percent = 0;
+  if (percent > 100) percent = 100;
+  if (n < 4 || n > 80 || !pixels ())
+    return EXECUTION_FAILURE;
+
+  c = cnew ((n + 3) * cw, ch);
+  y = ch / 4; h = ch - 2 * y; t = ch > 20 ? 2 : 1;
+  box (&c, 0, y, n * cw, h, h / 2, GREY);
+  for (i = t; i < n * cw - t; i++)
+    for (j = y + t; j < y + h - t; j++)
+      c.p[4 * ((size_t) j * c.w + i) + 3] = 0;
+  w = percent * n * cw / 100;
+  if (w > 0)
+    box (&c, 0, y, w < h ? h : w, h, h / 2, GREEN);
+  if (hour >= 0)
+    clock_face (&c, (n + 1) * cw, hour, BLUE);
+  else if (material (&c, (n + 1) * cw, 0xe86c, GREEN) < 0)	/* check_circle */
+    {
+      int x0 = (n + 1) * cw;
+      line (&c, x0 + 1, ch / 2, x0 + cw - 2, ch * 3 / 4, t + 1, GREEN);
+      line (&c, x0 + cw - 2, ch * 3 / 4, x0 + 2 * cw - 3, ch / 4, t + 1, GREEN);
+    }
+  draw (&c, 0);
+  free (c.p);
+  fflush (stdout);
+  return EXECUTION_SUCCESS;
+}
+
+int
+ticon_builtin (WORD_LIST *list)
+{
+  const char *kind;
+  int x, s, t, mid, tip, tail;
+  Canvas c;
+
+  if (!list)
+    { builtin_usage (); return EX_USAGE; }
+  kind = list->word->word;
+  if (!pixels ())
+    return EXECUTION_FAILURE;
+  c = cnew (2 * cw, ch);
+  t = ch > 20 ? 3 : 2; mid = cw - t / 2; s = cw / 2 + 1; x = mid;
+  {
+    static const struct { const char *kind; unsigned code, rgb; } icons[] = {
+      { "install", 0xe8d7, BLUE }, { "download", 0xf090, BLUE }, { "upgrade", 0xf0fb, GREEN },
+      { "remove", 0xe872, RED }, { "build", 0xe869, PURPLE } };
+    size_t i;
+    for (i = 0; i < sizeof icons / sizeof *icons; i++)
+      if (strcmp (kind, icons[i].kind) == 0 && material (&c, 0, icons[i].code, icons[i].rgb) == 0)
+	{
+	  draw (&c, 0);
+	  free (c.p);
+	  fflush (stdout);
+	  return EXECUTION_SUCCESS;
+	}
+  }
+  if (strcmp (kind, "remove") == 0)
+    {
+      line (&c, x - s, ch / 4, x + s, ch * 3 / 4, t, RED);
+      line (&c, x - s, ch * 3 / 4, x + s, ch / 4, t, RED);
+    }
+  else if (strcmp (kind, "build") == 0)
+    {
+      box (&c, x - s, ch / 4, 2 * s + t, ch / 2, 2, PURPLE);
+    }
+  else
+    {
+      unsigned col = strcmp (kind, "upgrade") == 0 ? GREEN : BLUE;
+      int up = strcmp (kind, "upgrade") == 0;
+      tip = up ? 2 : ch - 5; tail = up ? ch - 4 : 2;
+      line (&c, mid, tail, mid, tip, t, col);
+      line (&c, mid - s, tip + (up ? s : -s), mid, tip, t, col);
+      line (&c, mid + s, tip + (up ? s : -s), mid, tip, t, col);
+      if (strcmp (kind, "download") == 0)
+	line (&c, mid - s, ch - 3, mid + s, ch - 3, t, col);
+    }
+  draw (&c, 0);
+  free (c.p);
+  fflush (stdout);
+  return EXECUTION_SUCCESS;
+}
+
+/* ---------------- fonts ---------------- */
+#define MAXGLYPHS 4096
+typedef struct { unsigned cp; int w; unsigned char *bits; } Glyph;	/* one byte per pixel */
+typedef struct
+{
+  int h, n;			/* bitmap fonts: line height and glyphs */
+  Glyph *g;
+  FT_Library lib;		/* outline fonts */
+  FT_Face face;
+} Font;
+
+static void
+font_free (Font *f)
+{
+  int i;
+  for (i = 0; i < f->n; i++)
+    free (f->g[i].bits);
+  free (f->g);
+  if (f->face) FT_Done_Face (f->face);
+  if (f->lib) FT_Done_FreeType (f->lib);
+  memset (f, 0, sizeof *f);
+}
+
+static unsigned
+utf8_next (const char **p)
+{
+  const unsigned char *s = (const unsigned char *) *p;
+  unsigned c = *s++;
+  int n = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+  if (n)
+    c &= 0x3f >> n;
+  while (n-- > 0 && (*s & 0xc0) == 0x80)
+    c = c << 6 | (*s++ & 0x3f);
+  *p = (const char *) s;
+  return c;
+}
+
+static Glyph *
+glyph_add (Font *f, unsigned cp, int w, int h)
+{
+  Glyph *g;
+  if (f->n >= MAXGLYPHS || w < 1 || w > 64 || h < 1 || h > 64)
+    return 0;
+  if (!f->g)
+    f->g = calloc (MAXGLYPHS, sizeof *f->g);
+  g = &f->g[f->n];
+  g->cp = cp; g->w = w;
+  if (!(g->bits = calloc ((size_t) w, h)))
+    return 0;
+  f->n++;
+  return g;
+}
+
+/* a console font: PSF version 1 or 2, gzipped or not */
+static int
+load_psf (const char *path, Font *f)
+{
+  unsigned char *d = calloc (1, 1 << 20), *rows, *tab;
+  gzFile z = gzopen (path, "rb");
+  int len = 0, w, h, count, size, stride, i, x, y, v2, has_table, status = -1;
+  unsigned offset;
+
+  if (z && d)
+    len = gzread (z, d, 1 << 20);
+  if (z)
+    gzclose (z);
+  if (len < 4)
+    goto out;
+#define LE32(o) ((unsigned) d[o] | (unsigned) d[(o) + 1] << 8 | (unsigned) d[(o) + 2] << 16 | (unsigned) d[(o) + 3] << 24)
+  if (d[0] == 0x36 && d[1] == 0x04)
+    { v2 = 0; w = 8; h = size = d[3]; count = d[2] & 1 ? 512 : 256; has_table = d[2] & 6; offset = 4; }
+  else if (len >= 32 && LE32 (0) == 0x864ab572u)
+    { v2 = 1; offset = LE32 (8); has_table = LE32 (12) & 1; count = LE32 (16); size = LE32 (20); h = LE32 (24); w = LE32 (28); }
+  else
+    goto out;
+  stride = (w + 7) / 8;
+  if (w < 1 || w > 64 || h < 1 || h > 64 || count < 1 || count > MAXGLYPHS || size != stride * h ||
+      offset > (unsigned) len || (size_t) count * size > (size_t) len - offset)
+    goto out;
+  rows = d + offset;
+  tab = rows + (size_t) count * size;
+  for (i = 0; i < count; i++)
+    {
+      unsigned cp = i;
+      Glyph *g;
+      if (has_table && tab < d + len)		/* the first code point listed for this glyph */
+	{
+	  if (v2)
+	    {
+	      const char *q = (const char *) tab;
+	      if (*tab != 0xff && *tab != 0xfe)
+		cp = utf8_next (&q);
+	      while (tab < d + len && *tab++ != 0xff)
+		;
+	    }
+	  else
+	    {
+	      unsigned u = tab + 1 < d + len ? tab[0] | tab[1] << 8 : 0xffff;
+	      if (u != 0xffff && u != 0xfffe)
+		cp = u;
+	      while (tab + 1 < d + len)
+		{ u = tab[0] | tab[1] << 8; tab += 2; if (u == 0xffff) break; }
+	    }
+	}
+      if (!(g = glyph_add (f, cp, w, h)))
+	goto out;
+      for (y = 0; y < h; y++)
+	for (x = 0; x < w; x++)
+	  g->bits[y * w + x] = rows[i * size + y * stride + x / 8] >> (7 - x % 8) & 1;
+    }
+  f->h = h;
+  status = 0;
+out:
+  free (d);
+  return status;
+}
+
+/* the tosh font format, made to be typed by hand:
+	height 7
+	char A          (or: char U+2665)
+	.###.
+	#...#           ... one line per row, # is ink  */
+static int
+load_tfont (const char *path, Font *f)
+{
+  FILE *in = fopen (path, "r");
+  char l[256];
+  Glyph *g = 0;
+  int row = 0, x;
+
+  if (!in)
+    return -1;
+  while (fgets (l, sizeof l, in))
+    {
+      l[strcspn (l, "\r\n")] = 0;
+      if (!strncmp (l, "height ", 7) && !f->n)
+	f->h = atoi (l + 7);
+      else if (!strncmp (l, "char ", 5))
+	{
+	  const char *q = l + 5;
+	  unsigned cp = !strncmp (q, "U+", 2) ? strtoul (q + 2, 0, 16) : utf8_next (&q);
+	  if (f->h < 1 || f->h > 64)
+	    break;
+	  g = glyph_add (f, cp, 64, f->h);	/* narrowed to its rows below */
+	  if (g) g->w = 1;
+	  row = 0;
+	}
+      else if (g && row < f->h && (*l == '#' || *l == '.' || *l == ' '))
+	{
+	  for (x = 0; l[x] && x < 64; x++)
+	    g->bits[row * 64 + x] = l[x] == '#';
+	  if (x > g->w) g->w = x;
+	  row++;
+	}
+    }
+  fclose (in);
+  for (x = 0; x < f->n; x++)		/* pack the rows to each glyph's own width */
+    {
+      Glyph *p = &f->g[x];
+      int y;
+      for (y = 1; y < f->h; y++)
+	memmove (p->bits + y * p->w, p->bits + y * 64, p->w);
+    }
+  return f->n ? 0 : -1;
+}
+
+static int
+ends (const char *s, const char *e)
+{
+  size_t a = strlen (s), b = strlen (e);
+  return a >= b && strcasecmp (s + a - b, e) == 0;
+}
+
+static int
+font_open (const char *name, Font *f)
+{
+  static const char *exts[] = { "", ".tfont", ".ttf", ".otf", ".psf", ".psfu", ".psf.gz", ".psfu.gz", ".gz" };
+  char path[1024], *home = get_string_value ("HOME");
+  const char *dirs[3];
+  char user[512];
+  int d, e;
+
+  memset (f, 0, sizeof *f);
+  snprintf (user, sizeof user, "%s/.config/tosh/fonts/", home ? home : "");
+  dirs[0] = user; dirs[1] = "/usr/share/tosh/fonts/"; dirs[2] = "/usr/share/kbd/consolefonts/";
+  path[0] = 0;
+  if (strchr (name, '/'))
+    snprintf (path, sizeof path, "%s", name);
+  else
+    for (d = 0; d < 3 && !path[0]; d++)
+      for (e = 0; e < (int) (sizeof exts / sizeof *exts); e++)
+	{
+	  struct stat st;
+	  snprintf (path, sizeof path, "%s%s%s", dirs[d], name, exts[e]);
+	  if (stat (path, &st) == 0 && S_ISREG (st.st_mode))
+	    break;
+	  path[0] = 0;
+	}
+  if (!path[0])
+    return -1;
+  if (ends (path, ".ttf") || ends (path, ".otf"))
+    {
+      if (FT_Init_FreeType (&f->lib) == 0 && FT_New_Face (f->lib, path, 0, &f->face) == 0)
+	return 0;
+    }
+  else if (ends (path, ".tfont") ? load_tfont (path, f) == 0 : load_psf (path, f) == 0)
+    return 0;
+  font_free (f);
+  return -1;
+}
+
+/* mix a colour into a pixel by how much of it the glyph covers */
+static void
+ink (Canvas *c, int x, int y, unsigned rgb, int cover)
+{
+  int r, g, b;
+  if (x < 0 || y < 0 || x >= c->w || y >= c->h || cover <= 0)
+    return;
+  if (term_bg[0] < 0 || c->p[4 * ((size_t) y * c->w + x) + 3])
+    { if (cover >= 128) dot (c, x, y, rgb); return; }
+  r = ((rgb >> 16 & 255) * cover + term_bg[0] * (255 - cover)) / 255;
+  g = ((rgb >> 8 & 255) * cover + term_bg[1] * (255 - cover)) / 255;
+  b = ((rgb & 255) * cover + term_bg[2] * (255 - cover)) / 255;
+  dot (c, x, y, RGB (r, g, b));
+}
+
+/* write at (x, y), the top left corner, `height' pixels high; returns the width. c may be null: measure */
+static int
+font_write (Canvas *c, Font *f, int x, int y, int height, unsigned rgb, const char *s)
+{
+  int start = x, scale, i, gx, gy;
+
+  if (height < 1) height = 1;
+  if (height > 512) height = 512;
+  if (f->face)
+    {
+      FT_Set_Pixel_Sizes (f->face, 0, height * 4 / 5 > 0 ? height * 4 / 5 : 1);
+      while (*s && x < 16384)
+	{
+	  FT_GlyphSlot slot = f->face->glyph;
+	  if (FT_Load_Char (f->face, utf8_next (&s), FT_LOAD_RENDER))
+	    continue;
+	  if (c && slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY)
+	    for (gy = 0; gy < (int) slot->bitmap.rows; gy++)
+	      for (gx = 0; gx < (int) slot->bitmap.width; gx++)
+		ink (c, x + slot->bitmap_left + gx, y + height * 3 / 4 - slot->bitmap_top + gy, rgb,
+		     slot->bitmap.buffer[gy * slot->bitmap.pitch + gx]);
+	  x += slot->advance.x >> 6;
+	}
+      return x - start;
+    }
+  scale = height / f->h;
+  if (scale < 1) scale = 1;
+  while (*s && x < 16384)
+    {
+      unsigned cp = utf8_next (&s);
+      Glyph *g = 0;
+      for (i = 0; i < f->n && !g; i++)
+	if (f->g[i].cp == cp)
+	  g = &f->g[i];
+      if (!g)				/* not in this font: a gap */
+	{ x += (f->h / 2 + 1) * scale; continue; }
+      if (c)
+	for (gy = 0; gy < f->h * scale; gy++)
+	  for (gx = 0; gx < g->w * scale; gx++)
+	    if (g->bits[gy / scale * g->w + gx / scale])
+	      dot (c, x + gx, y + gy, rgb);
+      x += (g->w + (g->w < 8 ? 1 : 0)) * scale;	/* narrow hand-made glyphs need a gap */
+    }
+  return x - start;
+}
+
+static int
+colour_of (const char *s, unsigned *rgb)
+{
+  static const struct { const char *name; unsigned v; } known[] = {
+    { "red", RED }, { "green", GREEN }, { "yellow", RGB (255, 200, 60) }, { "blue", BLUE },
+    { "purple", PURPLE }, { "grey", GREY }, { "gray", GREY }, { "white", RGB (230, 232, 235) } };
+  char *end;
+  size_t i;
+  for (i = 0; i < sizeof known / sizeof *known; i++)
+    if (!strcasecmp (s, known[i].name))
+      { *rgb = known[i].v; return 0; }
+  if (*s == '#' && strlen (s) == 7)
+    {
+      unsigned v = strtoul (s + 1, &end, 16);
+      if (!*end)
+	{ *rgb = v; return 0; }
+    }
+  return -1;
+}
+
+int
+text_builtin (WORD_LIST *list)
+{
+  const char *name = "default8x16";
+  int lines = 3, opt, w, height;
+  unsigned rgb = RGB (230, 232, 235);
+  char *s;
+  Font f;
+  Canvas c;
+
+  reset_internal_getopt ();
+  while ((opt = internal_getopt (list, "f:s:c:")) != -1)
+    switch (opt)
+      {
+      case 'f': name = list_optarg; break;
+      case 's': lines = atoi (list_optarg); break;
+      case 'c':
+	if (colour_of (list_optarg, &rgb) < 0)
+	  { builtin_error ("%s: unknown colour", list_optarg); return EX_USAGE; }
+	break;
+      CASE_HELPOPT;
+      default: builtin_usage (); return EX_USAGE;
+      }
+  list = loptend;
+  if (!list)
+    { builtin_usage (); return EX_USAGE; }
+  s = string_list (list);
+  screen_open ();
+  if (mode == G_TEXT)
+    { puts (s); free (s); fflush (stdout); return EXECUTION_SUCCESS; }
+  if (font_open (name, &f) < 0)
+    { builtin_error ("%s: no such font, or not one I can read", name); free (s); return EXECUTION_FAILURE; }
+  if (lines < 1) lines = 1;
+  if (lines > 12) lines = 12;
+  height = lines * ch;
+  if (!f.face && height < f.h)		/* a bitmap font is never shrunk */
+    height = f.h;
+  w = font_write (0, &f, 0, 0, height, rgb, s);
+  if (w > (cols - 1) * cw) w = (cols - 1) * cw;
+  if (w > 0)
+    {
+      c = cnew ((w + cw - 1) / cw * cw, (height + ch - 1) / ch * ch);
+      font_write (&c, &f, 0, 0, height, rgb, s);
+      draw (&c, 0);
+      newlines (c.h / ch);
+      free (c.p);
+    }
+  font_free (&f);
+  free (s);
+  fflush (stdout);
+  return EXECUTION_SUCCESS;
+}
+
+/* ---------------- the drawing language ---------------- */
+static void
+disc (Canvas *c, int cx, int cy, int r, int inner, unsigned rgb)
+{
+  int x, y;
+  for (y = -r; y <= r; y++)
+    for (x = -r; x <= r; x++)
+      if (x * x + y * y <= r * r && x * x + y * y >= inner * inner)
+	dot (c, cx + x, cy + y, rgb);
+}
+
+static int
+clamp (int v) { return v < -4096 ? -4096 : v > 4096 ? 4096 : v; }	/* a script cannot make us spin */
+
+int
+draw_builtin (WORD_LIST *list)
+{
+  char l[1024], cmd[16], word[512];
+  Canvas c = { 0, 0, 0 };
+  Font f;
+  unsigned rgb = RGB (230, 232, 235);
+  int have_font = 0, size = 16, status = EXECUTION_SUCCESS, v[5], n, at, number;
+  FILE *in;
+
+  if (no_options (list))
+    return EX_USAGE;
+  list = loptend;
+  screen_open ();
+  do
+    {
+      in = list ? fopen (list->word->word, "r") : fdopen (dup (0), "r");
+      if (!in)
+	{
+	  if (list) file_error (list->word->word);
+	  status = EXECUTION_FAILURE;
+	  continue;
+	}
+      for (number = 1; fgets (l, sizeof l, in); number++)
+	{
+	  int ok = 1, i;
+	  l[strcspn (l, "\r\n")] = 0;
+	  if (sscanf (l, "%15s %n", cmd, &at) < 1 || cmd[0] == '#')
+	    continue;
+	  n = sscanf (l + at, "%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]);
+	  for (i = 0; i < n; i++)
+	    v[i] = clamp (v[i]);
+	  if (!strcmp (cmd, "size") && n >= 2 && !c.p && v[0] > 0 && v[1] > 0 && v[0] <= 4096 && v[1] <= 2048)
+	    c = cnew ((v[0] + cw - 1) / cw * cw, (v[1] + ch - 1) / ch * ch);
+	  else if (!strcmp (cmd, "color") || !strcmp (cmd, "colour"))
+	    ok = sscanf (l + at, "%511s", word) == 1 && colour_of (word, &rgb) == 0;
+	  else if (!strcmp (cmd, "font") && sscanf (l + at, "%511s %d", word, &size) >= 1)
+	    {
+	      if (have_font) font_free (&f);
+	      have_font = font_open (word, &f) == 0;
+	      ok = have_font;
+	    }
+	  else if (!c.p)
+	    ok = 0;
+	  else if (!strcmp (cmd, "rect") && n >= 4)
+	    box (&c, v[0], v[1], v[2], v[3], n > 4 && v[4] > 0 ? v[4] : 0, rgb);
+	  else if (!strcmp (cmd, "line") && n >= 4)
+	    line (&c, v[0], v[1], v[2], v[3], n > 4 && v[4] > 0 && v[4] < 64 ? v[4] : 1, rgb);
+	  else if (!strcmp (cmd, "circle") && n >= 3 && v[2] >= 0 && v[2] <= 1024)
+	    disc (&c, v[0], v[1], v[2], 0, rgb);
+	  else if (!strcmp (cmd, "ring") && n >= 3 && v[2] >= 0 && v[2] <= 1024)
+	    disc (&c, v[0], v[1], v[2], v[2] - (n > 3 && v[3] > 0 ? v[3] : 2), rgb);
+	  else if (!strcmp (cmd, "text") && sscanf (l + at, "%d %d %n", &v[0], &v[1], &i) >= 2)
+	    {
+	      if (!have_font)
+		have_font = font_open ("default8x16", &f) == 0;
+	      if (have_font)
+		font_write (&c, &f, clamp (v[0]), clamp (v[1]), size, rgb, l + at + i);
+	      ok = have_font;
+	    }
+	  else
+	    ok = 0;
+	  if (!ok)
+	    {
+	      builtin_error ("line %d: cannot do \"%.60s\"%s", number, l, c.p ? "" : " (start with: size W H)");
+	      status = EXECUTION_FAILURE;
+	    }
+	}
+      fclose (in);
+    }
+  while (list && (list = list->next));
+  if (c.p)
+    {
+      if (mode == G_TEXT)
+	printf ("[picture %d x %d]\n", c.w, c.h);
+      else
+	{ draw (&c, 0); newlines (c.h / ch); }
+      free (c.p);
+    }
+  if (have_font)
+    font_free (&f);
+  fflush (stdout);
+  return status;
+}
+
+int
+gfxreset_builtin (WORD_LIST *list)
+{
+  unsigned char *font;
+  struct unimapdesc map;
+  struct unimapinit init = { 0, 0, 0 };
+  int w, h, count, n, fd, ok = 0;
+
+  find_vt ();
+  if ((fd = open (state_path ("font"), O_RDONLY | O_NOFOLLOW)) < 0)
+    return EXECUTION_SUCCESS;			/* the font was never changed */
+  font = malloc (FONT_BYTES);
+  map.entries = malloc (sizeof *map.entries * 4096);
+  if (read (fd, &w, sizeof w) == sizeof w && read (fd, &h, sizeof h) == sizeof h &&
+      read (fd, &count, sizeof count) == sizeof count && read (fd, &n, sizeof n) == sizeof n &&
+      n >= 0 && n <= 4096 && read (fd, font, FONT_BYTES) == FONT_BYTES &&
+      read (fd, map.entries, n * sizeof *map.entries) == (ssize_t) (n * sizeof *map.entries))
+    {
+      /* the saved count is what we asked for (512); the real one is told by the glyph map */
+      int i, highest = 0;
+      for (i = 0; i < n; i++)
+	if (map.entries[i].fontpos > highest)
+	  highest = map.entries[i].fontpos;
+      count = highest < 256 ? 256 : 512;
+      map.entry_ct = n;
+      ok = font_op (KD_FONT_OP_SET, font, &w, &h, &count) == 0 &&
+	   ioctl (vt_fd, PIO_UNIMAPCLR, &init) == 0 && ioctl (vt_fd, PIO_UNIMAP, &map) == 0;
+    }
+  close (fd);
+  free (font); free (map.entries);
+  if (!ok)
+    { builtin_error ("could not restore the font - run: setfont"); return EXECUTION_FAILURE; }
+  unlink (state_path ("font"));
+  unlink (state_path ("next"));
+  return EXECUTION_SUCCESS;
+}

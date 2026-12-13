@@ -1,0 +1,2 @@
+tosh is GNU bash 5.3 (https://ftp.gnu.org/gnu/bash/bash-5.3.tar.gz, GPL-3.0-or-later) with extra builtins.
+These files are all the changes: package.sh patches the bash source and builds the package.

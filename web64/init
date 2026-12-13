@@ -7,4 +7,8 @@ hostname timeos; mkdir -p /home /etc /srv /opt /usr/local; echo arm > /proc/time
 mkdir -p /root/project
 if mount -t 9p -o trans=virtio,version=9p2000.L,msize=131072 project /root/project 2>/dev/null; then cd /root/project; fi
 echo; echo "timeOS $(uname -r). Type 'busybox --list' to see the commands."
-while true; do setsid sh -c 'exec sh -l </dev/ttyS0 >/dev/ttyS0 2>&1'; done
+# tosh if the toolchain image brought it, else BusyBox's shell.
+export TERM=xterm-256color
+run='exec sh -l'
+[ -x /usr/bin/tosh ] && run='. /etc/profile; export SHELL=/usr/bin/tosh; exec /usr/bin/tosh -i'
+while true; do setsid sh -c "exec </dev/ttyS0 >/dev/ttyS0 2>&1; $run"; done

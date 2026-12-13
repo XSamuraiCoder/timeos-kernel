@@ -40,7 +40,8 @@ async function type(line) { await page.locator(".xterm-helper-textarea").focus()
 const initrd = !!process.env.INITRD;
 try {
   await page.goto(`http://127.0.0.1:8099/${initrd ? "?initrd" : ""}`);
-  await until("/root #", initrd ? 20 : 8);
+  // tosh's prompt with the toolchain image, BusyBox's without.
+  await until(initrd ? "root@timeos:" : "/root", initrd ? 20 : 8);
   console.log(`PROMPT after ${since()}s`);
   await type('uname -rm; echo x > a; rm a; tm undo; cat a; echo S""1');
   await until("\nS1", 3);
@@ -53,7 +54,7 @@ try {
     await type('cp -r /opt/CEdev/examples/hello_world/. /root/project/ && make >/dev/null && echo CE-""DONE');
     await until("\nCE-DONE", 20);
     console.log(`PROJECT BUILD: the page reads bin/DEMO.8xp, ${await page.evaluate(() => window.fs.readFile("/project/bin/DEMO.8xp").length)} bytes`);
-    await type('cd /root');
+    await type('cd /root; echo "$0 $BASH_VERSION"; type files | head -1');
     for (const [what, line] of [
       ["CEdev", "cp -r /opt/CEdev/examples/hello_world h && cd h && make && ls bin/*.8xp && touch /root/ok; cd /root"],
       ["Ndless", "printf 'int main(void){return 0;}' > n.c && nspire-gcc n.c -o n.elf && genzehn --input n.elf --output n.tns && ls n.tns && touch ok"],
