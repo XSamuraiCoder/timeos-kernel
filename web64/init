@@ -6,6 +6,12 @@ hostname timeos; mkdir -p /home /etc /srv /opt /usr/local; echo arm > /proc/time
 # The folder open in TIde, shared by the page: what's written here is written there.
 mkdir -p /root/project
 if mount -t 9p -o trans=virtio,version=9p2000.L,msize=131072 project /root/project 2>/dev/null; then cd /root/project; fi
+# The system image, if the machine has one: the toolchains and tosh, read from the disk as they're used.
+if mount -t squashfs -o ro /dev/vda /system 2>/dev/null; then
+  for d in opt usr lib lib64; do rm -rf "/$d"; ln -s "/system/$d" "/$d"; done
+  ln -s /system/usr/bin/tosh /bin/bash
+  mkdir -p /etc/profile.d; cp /system/etc/profile.d/*.sh /etc/profile.d/; cp /system/etc/passwd /etc/passwd
+fi
 echo; echo "timeOS $(uname -r). Type 'busybox --list' to see the commands."
 # tosh if the toolchain image brought it, else BusyBox's shell.
 export TERM=xterm-256color

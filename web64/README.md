@@ -6,6 +6,8 @@ headless Chromium and prints how long booting and building a CE program take.
 
 The page must be cross-origin isolated (COOP and COEP headers), because QEMU uses threads.
 
-With the toolchain image, the shell is tosh, made by XSamuraiCoder: GNU bash 5.3 (GPL-3.0-or-later) with
+The toolchains are in a system image (`image.sh`), a squashfs disk timeOS mounts.
+
+With the system image, the shell is tosh, made by XSamuraiCoder: GNU bash 5.3 (GPL-3.0-or-later) with
 builtins that draw icons, pictures and charts. Its source is in `tosh/`. The icons in `tosh/fonts` include
 Google's Material Icons (Apache-2.0).

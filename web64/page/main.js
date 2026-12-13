@@ -9,20 +9,15 @@ term.loadAddon(master);
 
 const params = new URLSearchParams(location.search);
 const names = ["bzImage", "bios-256k.bin", "kvmvapic.bin", "linuxboot_dma.bin", "vgabios-stdvga.bin"];
-if (params.has("initrd")) names.push("initrd");
-// The toolchain image is gzipped for the download; the browser unpacks it far faster than the emulator would.
-const get = async (n) => {
-  let body = (await fetch(n === "initrd" ? "initrd.gz" : n)).body;
-  if (n === "initrd") body = body.pipeThrough(new DecompressionStream("gzip"));
-  return new Uint8Array(await new Response(body).arrayBuffer());
-};
+if (params.has("system")) names.push("system.img");
+const get = async (n) => new Uint8Array(await (await fetch(n)).arrayBuffer());
 const files = await Promise.all(names.map(async (n) => [n, await get(n)]));
 
 const Module = {
   pty: slave,
   mainScriptUrlOrBlob: new URL("out.js", location).href,
-  arguments: ["-nographic", "-m", params.get("m") ?? "1536M", "-accel", "tcg,tb-size=256", "-L", "/pack/", "-nic", "none", "-virtfs", "local,path=/project,mount_tag=project,security_model=mapped-file",
-    "-kernel", "/pack/bzImage", ...(params.has("initrd") ? ["-initrd", "/pack/initrd"] : []), "-append", "console=ttyS0 quiet"],
+  arguments: ["-nographic", "-m", params.get("m") ?? "512M", "-accel", "tcg,tb-size=500", "-L", "/pack/", "-nic", "none", "-virtfs", "local,path=/project,mount_tag=project,security_model=mapped-file",
+    "-kernel", "/pack/bzImage", ...(params.has("system") ? ["-drive", "if=virtio,format=raw,readonly=on,file=/pack/system.img"] : []), "-append", "console=ttyS0 quiet"],
   preRun: [(m) => { m.FS.mkdir("/pack"); m.FS.mkdir("/project"); window.project?.(m.FS); for (const [n, data] of files) m.FS.writeFile(`/pack/${n}`, data); }],
 };
 const instance = await start(Module);
