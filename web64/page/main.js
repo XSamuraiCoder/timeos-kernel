@@ -21,7 +21,7 @@ const files = await Promise.all(names.map(async (n) => [n, await get(n)]));
 const Module = {
   pty: slave,
   mainScriptUrlOrBlob: new URL("out.js", location).href,
-  arguments: ["-nographic", "-m", params.get("m") ?? "1536M", "-accel", "tcg,tb-size=256", "-L", "/pack/", "-nic", "none", "-virtfs", "local,path=/project,mount_tag=project,security_model=none",
+  arguments: ["-nographic", "-m", params.get("m") ?? "1536M", "-accel", "tcg,tb-size=256", "-L", "/pack/", "-nic", "none", "-virtfs", "local,path=/project,mount_tag=project,security_model=mapped-file",
     "-kernel", "/pack/bzImage", ...(params.has("initrd") ? ["-initrd", "/pack/initrd"] : []), "-append", "console=ttyS0 quiet"],
   preRun: [(m) => { m.FS.mkdir("/pack"); m.FS.mkdir("/project"); window.project?.(m.FS); for (const [n, data] of files) m.FS.writeFile(`/pack/${n}`, data); }],
 };

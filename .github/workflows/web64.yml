@@ -10,12 +10,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/cache@v4
         id: cache
-        with: { path: qemu-out, key: qemu-wasm-0ef7b4e-virtfs-1 }
+        with: { path: qemu-out, key: qemu-wasm-0ef7b4e-virtfs-errno-1 }
       - if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          git clone -q https://github.com/ktock/qemu-wasm src && cd src && git checkout -q 0ef7b4e
+          git clone -q https://github.com/ktock/qemu-wasm src && git -C src checkout -q 0ef7b4e
+          python3 web64/errno.py src && cd src
           # zlib.net keeps only the newest release; this one is on GitHub.
           sed -i "s#https://zlib.net/zlib-\$ZLIB_VERSION.tar.xz#https://github.com/madler/zlib/releases/download/v\$ZLIB_VERSION/zlib-\$ZLIB_VERSION.tar.xz#" Dockerfile
           DOCKER_BUILDKIT=1 docker build -t buildqemu - < Dockerfile
