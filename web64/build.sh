@@ -39,6 +39,9 @@ for o in TTY PRINTK SERIAL_8250 SERIAL_8250_CONSOLE BINFMT_ELF BINFMT_SCRIPT BLK
   scripts/config -e $o
 done
 scripts/config -d SMP -e EMBEDDED --set-str INITRAMFS_SOURCE "$W/initramfs.list" --set-str LOCALVERSION "-timeos-web" -d LOCALVERSION_AUTO
+# tinyconfig builds for size, which costs a lot on an emulated processor: build for speed instead, with the
+# full memory allocator, and without the guards against processor flaws the emulator doesn't have.
+scripts/config -d CC_OPTIMIZE_FOR_SIZE -e CC_OPTIMIZE_FOR_PERFORMANCE -d SLUB_TINY -d CPU_MITIGATIONS
 make -s ARCH=x86_64 olddefconfig
 make -s ARCH=x86_64 -j"$(nproc)" LOCALVERSION= bzImage
 cp arch/x86/boot/bzImage "$W/bzImage"
