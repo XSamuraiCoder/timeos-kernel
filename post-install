@@ -1,0 +1,26 @@
+#!/bin/sh
+# post-install of the linux package: make this kernel the one the "timeOS" boot entry starts.
+KV=@KV@
+R=${TIMEOS_ROOT:-}
+B=$R/boot
+G=$B/grub/grub.cfg
+[ -n "$R" ] || depmod -a "$KV" 2>/dev/null
+[ -s "$B/vmlinuz-$KV" ] || exit 0
+# the initrd: put what boot-related packages ask for into it again
+[ -z "$R" ] && command -v timeos-mkinitrd >/dev/null && timeos-mkinitrd
+[ -f "$G" ] || exit 0          # no boot menu yet (building an image): the installer writes one
+# point every entry that starts an installed-system kernel (/boot/vmlinuz-* or, on installs from the ISO,
+# /boot/bzImage) at this one: the upgrade removed the old kernel's modules. timeRecover and Windows are left alone.
+# The separate "timeOS (KVM)" entry of the old kvm package is dropped.
+awk -v kv="$KV" '
+  /^menuentry "timeOS \(KVM\)"/ { skip = 1 }
+  skip { if (/^}/) skip = 0; next }
+  $1 == "linux" && $2 ~ /^\/boot\/(vmlinuz|bzImage)/ { sub(/(vmlinuz|bzImage)[^ \t]*/, "vmlinuz-" kv) }
+  { print }
+' "$G" > "$G.new"
+# only take the new menu if it really has a timeOS entry that starts this kernel
+if awk -v kv="vmlinuz-$KV" '/^menuentry /{m = /^menuentry "timeOS" /} m && $1=="linux" && index($2, kv){ok=1} END{exit !ok}' "$G.new"; then
+  if cmp -s "$G" "$G.new"; then rm -f "$G.new"
+  else cp -p "$G" "$G.before-linux" && cat "$G.new" > "$G" && rm -f "$G.new" && sync; fi
+else rm -f "$G.new"; fi
+exit 0
