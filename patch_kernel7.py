@@ -74,6 +74,17 @@ patch("fs/open.c", [
      "\tif (length < 0)\n\t\treturn -EINVAL;\n\tret = tm_pre_truncate(dentry);\n\tif (ret)\n\t\treturn ret;\n\n"
      "\tnewattrs.ia_size = length;"),
 ])
+# Intel 8087:0a2b rejects Enhanced Setup Synchronous Connection (Invalid HCI Command Parameters),
+# so a Bluetooth headset's microphone gets no audio without this quirk
+BT = "drivers/bluetooth/btusb_main.c"
+old = "\tif (id->driver_info & BTUSB_MARVELL)\n\t\thdev->set_bdaddr = btusb_set_bdaddr_marvell;\n"
+s = pristine(BT)
+assert s.count(old) == 1, (BT, s.count(old))
+write_if_changed(os.path.join(K, BT), s.replace(old,
+    "\tif (le16_to_cpu(data->udev->descriptor.idVendor) == 0x8087 &&\n"
+    "\t    le16_to_cpu(data->udev->descriptor.idProduct) == 0x0a2b)\n"
+    "\t\thci_set_quirk(hdev, HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN);\n\n" + old))
+
 mk = os.path.join(K, "fs/Makefile")
 s = open(mk).read()
 if "timemachine.o" not in s:

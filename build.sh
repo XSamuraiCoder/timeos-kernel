@@ -13,7 +13,7 @@ fi
 wget -q https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$V.tar.xz
 sha256sum -c "$HERE/linux.sha256"
 tar -xJf linux-$V.tar.xz; rm linux-$V.tar.xz; cd linux-$V
-git init -q; git add -A fs include; git -c user.name=build -c user.email=build@localhost commit -qm base
+git init -q; git add -A fs include drivers/bluetooth/btusb_main.c; git -c user.name=build -c user.email=build@localhost commit -qm base
 python3 "$HERE/patch_kernel7.py" . "$HERE"
 make -s defconfig
 scripts/kconfig/merge_config.sh -m -O . .config "$HERE/fedora7-x86_64.config" "$HERE/kernel.config" "$HERE/kernel7.config" >/dev/null

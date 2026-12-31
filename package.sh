@@ -4,7 +4,7 @@
 # (a .tpm is a gzipped tar of PKGINFO, files/ and scripts/)
 set -e
 MR=$1; BZ=$2; KV=$3; UTS=$4; OUT=$5
-PV=7.3.8-r3
+PV=7.3.8-r4
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d); L=$W/linux
 M=files/usr/lib/modules/$KV
